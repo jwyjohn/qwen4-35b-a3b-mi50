@@ -1,0 +1,135 @@
+#include "blocks.h"
+#include "head.h"
+#include "qsa.h"
+using namespace q4;
+
+extern "C" __global__ void qwen4_geometry(uint64_t *out) {
+  if (threadIdx.x == 0) {
+    out[0] = sizeof(Row);
+    out[1] = sizeof(Target);
+    out[2] = sizeof(Cache);
+    out[3] = sizeof(Run);
+    out[4] = Fields;
+    out[5] = sizeof(VerifyRow);
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void qwen4_forward(Run run) {
+  Row *r = run.r;
+  uint32_t epoch = __hip_atomic_load(run.barrier + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+  if (run.first == 0) {
+    for (int i = tid(); i < run.count * 4 * D; i += nt()) {
+      int t = i / (4 * D);
+      r[t].res[i % (4 * D)] = __half2float(run.emb[t * D + i % D]);
+    }
+    sync(run.barrier, epoch);
+  }
+  for (int i = run.first; i < run.end; i++) {
+    const Layer &layer = run.target->layers[i];
+    if (run.ticks && !tid())
+      run.ticks[i * 6] = __builtin_amdgcn_s_memrealtime();
+    if (i == 1)
+      engram(layer, run, epoch);
+    hc(layer, r, run.count, HN1, true, run.barrier, epoch);
+    if (run.ticks && !tid())
+      run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
+    if (i >= 20 && i <= 36 && i % 4 == 0) {
+      int tap = (i - 20) / 4;
+      for (int j = tid(); j < run.count * D; j += nt())
+        r[j / D].aux[tap * D + j % D] = r[j / D].x[j % D];
+      sync(run.barrier, epoch);
+    }
+    if (i % 4 == 3)
+      qsa(layer, run, i, epoch);
+    else
+      gdn(layer, run, i, epoch);
+    if (run.ticks && !tid())
+      run.ticks[i * 6 + 2] = __builtin_amdgcn_s_memrealtime();
+    inject(r, run.count, run.barrier, epoch);
+    hc(layer, r, run.count, HN2, true, run.barrier, epoch);
+    if (run.ticks && !tid())
+      run.ticks[i * 6 + 3] = __builtin_amdgcn_s_memrealtime();
+    moe(layer, r, run.count, i == 0 || i == 6 || i == 7 || i == 22, run.selected, run.barrier, epoch);
+    if (run.ticks && !tid())
+      run.ticks[i * 6 + 4] = __builtin_amdgcn_s_memrealtime();
+    inject(r, run.count, run.barrier, epoch);
+    if (run.ticks && !tid())
+      run.ticks[i * 6 + 5] = __builtin_amdgcn_s_memrealtime();
+  }
+  if (run.end == 40 && run.logitFrom < run.count) {
+    Row *out = r + run.logitFrom;
+    int count = run.count - run.logitFrom;
+    hc(run.target->finalMix, out, count, HN1, false, run.barrier, epoch);
+    head(run.target->head, out, count, run.logits, run.winners, run.barrier, epoch);
+  }
+}
+
+#include "draft.h"
+
+// Independent HBM bandwidth and register-resident arithmetic calibration.
+extern "C" __global__ __launch_bounds__(256) void qwen4_bw(const uint4 *src, uint32_t *out, int vectors) {
+  uint4 v = {0, 0, 0, 0};
+  for (int i = tid(); i < vectors; i += nt()) {
+    uint4 x = src[i];
+    v.x ^= x.x;
+    v.y ^= x.y;
+    v.z ^= x.z;
+    v.w ^= x.w;
+  }
+  out[tid()] = v.x ^ v.y ^ v.z ^ v.w;
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_peak(float *out, int kind, int rounds) {
+  uint32_t a = 0x3b403a20u + (threadIdx.x & 63), b = 0x3c003c00u;
+  float f[8] = {};
+  int z[8] = {};
+  if (kind == 0) {
+    for (int n = 0; n < rounds; n++) {
+#pragma unroll
+      for (int k = 0; k < 8; k++)
+        asm volatile("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(z[k]) : "v"(a), "v"(b));
+    }
+  } else if (kind == 1) {
+    for (int n = 0; n < rounds; n++) {
+#pragma unroll
+      for (int k = 0; k < 8; k++)
+        asm volatile("v_dot2_f32_f16 %0,%1,%2,%0" : "+v"(f[k]) : "v"(a), "v"(b));
+    }
+  } else {
+    float x = __uint_as_float(a), y = __uint_as_float(b);
+    for (int n = 0; n < rounds; n++) {
+#pragma unroll
+      for (int k = 0; k < 8; k++)
+        asm volatile("v_fma_f32 %0,%1,%2,%0" : "+v"(f[k]) : "v"(x), "v"(y));
+    }
+  }
+  float v = 0;
+  for (int k = 0; k < 8; k++)
+    v += float(z[k]) + f[k];
+  out[tid()] = v;
+}
+
+extern "C" __global__ void qwen4_rollback(Cache *cache, const H *snapshot, const VerifyRow *log, int start,
+                                          int count) {
+  constexpr int stateSize = 30 * 32 * 128 * 128, convSize = 30 * 3 * 8192, pleSize = 9 * 8192;
+  for (int i = tid(); i < stateSize; i += nt()) {
+    int k = i % 128, c = (i / 128) % 128, h = (i / (128 * 128)) % 32, l = i / (32 * 128 * 128);
+    float x = __half2float(snapshot[i]);
+    for (int t = 0; t < count; t++)
+      x = fp16(fmaf(log[t].delta[l][h * 128 + c], log[t].key[l][h / 2 * 128 + k], x * log[t].alpha[l][h]));
+    cache->gdn[i] = H(x);
+  }
+  int last = start + count - 1;
+  for (int i = tid(); i < convSize; i += nt()) {
+    int ch = i % 8192, slot = i / 8192 % 3, l = i / (3 * 8192), p = last - (last - slot + 3) % 3;
+    cache->conv[i] = p >= start ? log[p - start].conv[l][ch] : snapshot[stateSize + i];
+  }
+  for (int i = tid(); i < pleSize; i += nt()) {
+    int ch = i % 8192, slot = i / 8192, p = last - (last - slot + 9) % 9;
+    cache->ple[i] = p >= start ? log[p - start].ple[ch] : snapshot[stateSize + convSize + i];
+  }
+  for (int i = tid(); i < 10 * 4 * 128; i += nt()) {
+    int ch = i % 128, slot = (i / 128) % 4, l = i / (4 * 128), p = last - (last - slot + 4) % 4;
+    auto tail = reinterpret_cast<const float *>(snapshot + stateSize + convSize + pleSize);
+    cache->q[l].tail[slot * 128 + ch] = p >= start ? log[p - start].tail[l][ch] : tail[i];
+  }
+}

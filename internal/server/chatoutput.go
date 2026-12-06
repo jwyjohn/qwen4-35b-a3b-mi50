@@ -86,6 +86,19 @@ func (p *chatOutput) push(id int32) chatPart {
 	marker := string(p.tok.TokenBytes(id))
 	next := "content"
 	switch marker {
+	case "<think>":
+		next = "reasoning"
+	case "</think>":
+		next = "content"
+	case "<tool_call>":
+		next = "tool_calls"
+	case "</tool_call>":
+		if p.field == "tool_calls" {
+			p.body.WriteString(p.track.flush())
+			p.field = "content"
+			return p.qwenEndCall()
+		}
+		return chatPart{}
 	case "<|message_model|>":
 		next = "header"
 	case "<|content_thinking|>":

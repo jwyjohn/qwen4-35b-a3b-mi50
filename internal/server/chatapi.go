@@ -15,6 +15,10 @@ func (s *Server) chatPrompt(o *ojson.Object) ([]int32, chatTools, error) {
 	if err != nil {
 		return nil, tools, err
 	}
+	if s.modelID == Qwen4Name {
+		ids, err := qwenChat(s.Tok, o, tools)
+		return ids, tools, err
+	}
 	prompt, err := renderChat(o, tools)
 	if err != nil {
 		return nil, tools, err
@@ -111,6 +115,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	created := time.Now().Unix()
 	j := s.submit(r, g.request(prompt))
 	out := newChatOutput(s.Tok, g, tools)
+	if s.modelID == Qwen4Name {
+		effort, _ := qwenEffort(o)
+		out.body.Reset()
+		out.field = "reasoning"
+		if effort == "off" {
+			out.field = "content"
+		}
+	}
 	finish := func(result jobResult) (string, any, error) {
 		if result.err != nil {
 			return "", nil, result.err

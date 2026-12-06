@@ -126,6 +126,7 @@ type mergeRule struct {
 
 // Tokenizer encodes and decodes. It is safe for concurrent use after Load.
 type Tokenizer struct {
+	split   func(string) int
 	tokens  [][]byte
 	flags   []byte
 	whole   map[string]int32
@@ -148,7 +149,7 @@ func Load(b []byte) (*Tokenizer, error) {
 	le := binary.LittleEndian
 	n := int(le.Uint32(b[8:]))
 	p := 12
-	t := &Tokenizer{tokens: make([][]byte, n), flags: make([]byte, n), whole: make(map[string]int32, n)}
+	t := &Tokenizer{split: inklingSplit, tokens: make([][]byte, n), flags: make([]byte, n), whole: make(map[string]int32, n)}
 	for i := 0; i < n; i++ {
 		t.flags[i] = b[p]
 		l := int(le.Uint16(b[p+1:]))
@@ -275,7 +276,7 @@ func (t *Tokenizer) bpe(piece string, out []int32) []int32 {
 func (t *Tokenizer) encodePlain(s string, out []int32) []int32 {
 	s = strings.ToValidUTF8(s, "�")
 	for i := 0; i < len(s); {
-		e := i + inklingSplit(s[i:])
+		e := i + t.split(s[i:])
 		out = t.bpe(s[i:e], out)
 		i = e
 	}

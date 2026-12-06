@@ -1,0 +1,19 @@
+name: qwen4-mi50
+services:
+  go:
+    image: alpine:3.23
+    read_only: true
+    user: "65534:65534"
+    group_add:
+      - "${QWEN4_RENDER_GID:-992}"
+      - "${QWEN4_VIDEO_GID:-44}"
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    ports:
+      - "127.0.0.1:${QWEN4_PORT:-16002}:8000"
+    volumes:
+      - ./dist/qwen4-mi50:/bin/qwen4-mi50:ro
+      - ${QWEN4_MODEL_DIR:-./models/qwen4-g32}:/models/qwen4:ro
+    entrypoint: ["/bin/qwen4-mi50"]
+    command: ["-model", "/models/qwen4", "-listen", ":8000", "-context", "328704"]

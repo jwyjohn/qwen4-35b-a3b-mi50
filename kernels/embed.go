@@ -12,3 +12,12 @@ var InklingPrefill []byte
 
 //go:embed blit.co
 var Blit []byte
+
+//go:embed qwen4/target.co
+var Qwen4 []byte
+
+//go:embed qwen4/layer.def
+var Qwen4LayerFields string
+
+//go:embed qwen4/draft.def
+var Qwen4DraftFields string
