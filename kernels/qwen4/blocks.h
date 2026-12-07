@@ -417,12 +417,73 @@ __device__ void select_verifier_experts(Row &a) {
   if (!lane())
     a.sharedGate = sig(a.sharedGate);
 }
+// The short verifier reads each group of A8 inputs once for both projections.
+// Keep the four-wave reduction and both FP16 rounding points of dense_short.
+__device__ __noinline__ bool shared_verifier_product(const Layer &l, Row *r) {
+#if QWEN4_VERIFY_ROWS >= 2 && QWEN4_VERIFY_ROWS <= 4
+  if (dense_w4(l.w[SG])) {
+    constexpr int rows = QWEN4_VERIFY_ROWS, columns = 4, groups = D / 32;
+    const uint8_t *gate = dense_bytes(l.w[SG]), *up = dense_bytes(l.w[SU]);
+    auto partial = reinterpret_cast<float(*)[rows][2 * columns]>(workgroup_scratch());
+    int lid = threadIdx.x, group = lid / columns, ch = lid % columns;
+    for (int panel = blockIdx.x; panel < 512 / columns; panel += gridDim.x) {
+      int col = panel * columns + ch;
+      size_t off = (size_t(col / 64) * groups + group) * 1152;
+      const auto *g = gate + off, *u = up + off;
+      uint4 gw = reinterpret_cast<const uint4 *>(g + 128)[col % 64];
+      uint4 uw = reinterpret_cast<const uint4 *>(u + 128)[col % 64];
+      uint32_t gc[] = {gw.x, gw.y, gw.z, gw.w}, uc[] = {uw.x, uw.y, uw.z, uw.w};
+      float gs = __half2float(reinterpret_cast<const H *>(g)[col % 64]);
+      float us = __half2float(reinterpret_cast<const H *>(u)[col % 64]);
+#pragma unroll
+      for (int t = 0; t < rows; t++) {
+        auto x = reinterpret_cast<const uint4 *>(r[t].denseInput + group * 32);
+        uint4 lo = x[0], hi = x[1];
+        uint32_t act[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        int a = 0, b = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          a = dot8nibbles(gc[j], act[2 * j], act[2 * j + 1], a);
+          b = dot8nibbles(uc[j], act[2 * j], act[2 * j + 1], b);
+        }
+        float pg = fmaf(float(a), gs, 0.f), pu = fmaf(float(b), us, 0.f);
+#pragma unroll
+        for (int shift = 32; shift >= columns; shift /= 2) {
+          pg += __shfl_down(pg, shift);
+          pu += __shfl_down(pu, shift);
+        }
+        if (lane() < columns) {
+          partial[lid / 64][t][ch] = pg;
+          partial[lid / 64][t][columns + ch] = pu;
+        }
+      }
+      __syncthreads();
+      if (lid < rows * columns) {
+        int t = lid / columns, j = lid % columns;
+        float scale = r[t].denseScale / 16.f;
+        float sums[2];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+          int k = i * columns + j;
+          sums[i] = fp16(((partial[0][t][k] + partial[1][t][k]) +
+                          (partial[2][t][k] + partial[3][t][k])) * scale);
+        }
+        reinterpret_cast<H *>(r[t].b)[panel * columns + j] = H(silu(sums[0]) * sums[1]);
+      }
+      __syncthreads();
+    }
+    return true;
+  }
+#endif
+  return false;
+}
 __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
   Row *r = run.r;
   int n = run.count, *plan = run.selected;
   uint32_t *f = run.barrier;
   bool high = layer == 0 || layer == 6 || layer == 7 || layer == 22;
+  bool sharedProduct = false;
   if (dense_w4(l.w[SG]))
     prepare_dense<D>(r, r->panelInput, n, f, e);
   if (n >= 256 && !dense_w4(l.w[SG])) {
@@ -431,8 +492,11 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   } else {
     target_projection<D, 256>(l.w[ROUTER], r, r->panelInput, r->route, n);
     target_projection<D, 1>(l.w[SMIX], r, r->panelInput, &r->sharedGate, n);
-    target_projection<D, 512>(l.w[SG], r, r->panelInput, r->sg, n);
-    target_projection<D, 512>(l.w[SU], r, r->panelInput, r->su, n);
+    sharedProduct = shared_verifier_product(l, r);
+    if (!sharedProduct) {
+      target_projection<D, 512>(l.w[SG], r, r->panelInput, r->sg, n);
+      target_projection<D, 512>(l.w[SU], r, r->panelInput, r->su, n);
+    }
   }
   if (!high && !dense_w4(l.w[SG])) {
     if (n <= 8)
@@ -487,12 +551,13 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
       }
     }
   auto sharedInput = reinterpret_cast<uint32_t *>(r->b);
-  for (int i = tid(); i < n * 256; i += nt()) {
-    int t = i / 256, k = (i % 256) * 2;
-    Row &v = r[t];
-    float x = fp16(silu(v.sg[k]) * v.su[k]), y = fp16(silu(v.sg[k + 1]) * v.su[k + 1]);
-    row(sharedInput, t)[k / 2] = halfPair(x, y);
-  }
+  if (!sharedProduct)
+    for (int i = tid(); i < n * 256; i += nt()) {
+      int t = i / 256, k = (i % 256) * 2;
+      Row &v = r[t];
+      float x = fp16(silu(v.sg[k]) * v.su[k]), y = fp16(silu(v.sg[k + 1]) * v.su[k + 1]);
+      row(sharedInput, t)[k / 2] = halfPair(x, y);
+    }
   sync(f, e);
   if (run.routes)
     for (int i = tid(); i < n * 8; i += nt())
