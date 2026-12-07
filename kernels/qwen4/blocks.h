@@ -173,7 +173,7 @@ __device__ __noinline__ void inject_norm(Row *r, int n, const H *weight) {
 }
 template <bool FuseUpdate = false>
 __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e,
-                   bool updateResidual = false) {
+                   bool updateResidual = false, bool compactFirst = false) {
   verifier_rows(n);
   if (FuseUpdate && updateResidual)
     inject_norm(r, n, l.w[base]);
@@ -197,7 +197,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     if (!splitControls || blockIdx.x < downGroups)
       dense_project(l.w[base + 1], r, r->a, 4 * D, 256, n);
   } else {
-    control_down(l.w[base + 1], r, n);
+    control_down(l.w[base + 1], r, n, compactFirst);
   }
   if (splitControls) {
     if (blockIdx.x >= downGroups)
@@ -216,7 +216,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
       hi += v.a[p * 256 + j + 1];
     }
     float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
-    if (!quantized && (n <= 8 || n >= 1024))
+    if (!quantized && (n <= 8 || n >= 1024 || compactFirst))
       reinterpret_cast<uint32_t *>(v.mix)[j / 2] = halfPair(x, y);
     else
       v.panelInput[j / 2] = halfPair(x, y);
@@ -239,7 +239,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     sync(f, e);
     return;
   }
-  if (!quantized && n >= 1024) {
+  if (!quantized && (n >= 1024 || compactFirst)) {
     large_panel<3, 8, 4, 1, PanelUse::ResidualMix>(l.w[base + 2], reinterpret_cast<const uint32_t *>(r->mix),
                                                    r->x, 256, 4 * D, n, r);
     sync(f, e);

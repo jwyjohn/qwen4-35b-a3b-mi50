@@ -333,9 +333,9 @@ template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
     __syncthreads();
   }
 }
-__device__ __noinline__ void control_down(const H *w, Row *r, int n) {
+__device__ __noinline__ void control_down(const H *w, Row *r, int n, bool compactFirst) {
   verifier_rows(n);
-  if (n >= 1024)
+  if (n >= 1024 || compactFirst)
     large_panel<6, 4, 4, wideControlSplits>(w, reinterpret_cast<const uint32_t *>(r->controlNorm), r->a, 8192,
                                             256, n);
   else if (n >= 64)

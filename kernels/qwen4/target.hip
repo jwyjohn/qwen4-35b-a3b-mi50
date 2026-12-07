@@ -28,11 +28,11 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
 // Four residual streams start with the same embedding. A compact first-layer
 // projection reads representative tokens and later restores the original order.
 __device__ __forceinline__ void embed_rows(Row *rows, const H *embeddings, int count,
-                                           const int *representatives = nullptr, int distinct = 0) {
+                                           const int *representatives = nullptr) {
   constexpr int vectors = D / 8;
   for (int i = tid(); i < count * vectors; i += nt()) {
     int t = i / vectors, j = i % vectors;
-    int source = representatives ? representatives[t < distinct ? t : 0] : t;
+    int source = representatives ? representatives[t] : t;
     uint4 value = reinterpret_cast<const uint4 *>(embeddings + source * D)[j];
 #pragma unroll
     for (int stream = 0; stream < 4; stream++)
@@ -57,8 +57,8 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
         dst[j] = src[j];
     }
     if (firstRowMap) {
-      // The FP16 control projections select their long-input reduction at 1024 rows.
-      embed_rows(r, run.emb, max(1024, firstRowMap[0]), firstRowMap + 1, firstRowMap[0]);
+      // The map includes valid source rows for the final 128-position GEMM tile.
+      embed_rows(r, run.emb, firstRowMap[0], firstRowMap + 1);
     } else if constexpr (Span) {
       embed_rows(r, run.emb, run.count);
     } else {
@@ -109,8 +109,10 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
         run.ticks[i * 6] = __builtin_amdgcn_s_memrealtime();
       if (i == 1)
         engram(layer, run, epoch);
-      int controlRows = i == 0 && firstRowMap ? max(1024, firstRowMap[0]) : run.count;
-      hc<Span>(layer, r, controlRows, HN1, true, run.barrier, epoch, updateOnEntry);
+      // Use the same long-block FP16 reduction on the compact set of embeddings.
+      bool compactFirst = i == 0 && firstRowMap;
+      int controlRows = compactFirst ? firstRowMap[0] : run.count;
+      hc<Span>(layer, r, controlRows, HN1, true, run.barrier, epoch, updateOnEntry, compactFirst);
       if (run.ticks && !tid())
         run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
       if (i >= 20 && i <= 36 && i % 4 == 0 && run.auxFrom < run.count) {
