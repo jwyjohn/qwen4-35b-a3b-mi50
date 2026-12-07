@@ -149,8 +149,15 @@ func OpenGPU() (*GPU, error) {
 		width int
 		code  []byte
 		gws   bool
-	}{{2, kernels.Qwen4Verify2, false}, {4, kernels.Qwen4Verify4, false}, {8, kernels.Qwen4Verify8, false},
-		{2, kernels.Qwen4Verify2GWS, true}, {4, kernels.Qwen4Verify4GWS, true}, {8, kernels.Qwen4Verify8GWS, true}} {
+	}{
+		{2, kernels.Qwen4Verify2, false}, {2, kernels.Qwen4Verify2GWS, true},
+		{3, kernels.Qwen4Verify3, false}, {3, kernels.Qwen4Verify3GWS, true},
+		{4, kernels.Qwen4Verify4, false}, {4, kernels.Qwen4Verify4GWS, true},
+		{5, kernels.Qwen4Verify5, false}, {5, kernels.Qwen4Verify5GWS, true},
+		{6, kernels.Qwen4Verify6, false}, {6, kernels.Qwen4Verify6GWS, true},
+		{7, kernels.Qwen4Verify7, false}, {7, kernels.Qwen4Verify7GWS, true},
+		{8, kernels.Qwen4Verify8, false}, {8, kernels.Qwen4Verify8GWS, true},
+	} {
 		if variant.gws && d.Props["num_gws"] == 0 {
 			continue
 		}

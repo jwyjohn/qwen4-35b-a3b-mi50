@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Measure the two-, four-, and eight-row verification paths within each request.
+// Measure each verification width within the request. Start with two, four and eight rows.
 // Estimate the number of admitted target outputs from observed draft edges.
 type verificationPolicy struct {
 	cost    [9]time.Duration
@@ -59,21 +59,22 @@ func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime ti
 		survival *= (4*float64(c) + float64(b.matches)) / (4 + float64(b.trials))
 		admitted[i+2] = admitted[i+1] + survival
 	}
-	cost := p.cost[rows]
-	if cost == 0 {
-		low, high := 4, 8
-		if rows < 4 {
-			low, high = 2, 4
+	// Interpolate between measured widths until a new width has its own timing.
+	var costs [9]time.Duration
+	for w := 2; w <= rows; w++ {
+		costs[w] = p.cost[w]
+		if p.samples[w] == 0 {
+			low, high := 4, 8
+			if w < 4 {
+				low, high = 2, 4
+			}
+			costs[w] = p.cost[low] + (p.cost[high]-p.cost[low])*time.Duration(w-low)/time.Duration(high-low)
 		}
-		cost = p.cost[low] + (p.cost[high]-p.cost[low])*time.Duration(rows-low)/time.Duration(high-low)
 	}
 	best := rows
-	for _, width := range [...]int{4, 2} {
-		if width >= best {
-			continue
-		}
-		if admitted[width]*float64(cost+draftTime) > 1.03*admitted[best]*float64(p.cost[width]+draftTime) {
-			best, cost = width, p.cost[width]
+	for w := rows - 1; w >= 2; w-- {
+		if admitted[w]*float64(costs[best]+draftTime) > 1.03*admitted[best]*float64(costs[w]+draftTime) {
+			best = w
 		}
 	}
 	return best
