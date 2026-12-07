@@ -26,9 +26,15 @@ type residentKernels struct {
 	verify                                   [9]*kfd.Kernel
 }
 
+type chunkKernels struct {
+	begin, resume, factors, propagate *kfd.Kernel
+}
+
 type GPU struct {
 	residentKernels
 	gws                               residentKernels
+	chunks                            chunkKernels
+	chunkResident                     uint32
 	d                                 *kfd.Device
 	q                                 *kfd.Queue
 	done                              *kfd.Signal
@@ -103,6 +109,17 @@ func OpenGPU() (*GPU, error) {
 		if err := loadResident(program, &g.gws); err != nil {
 			return nil, err
 		}
+		for name, out := range map[string]**kfd.Kernel{
+			"qwen4_chunk_begin": &g.chunks.begin, "qwen4_chunk_resume": &g.chunks.resume,
+			"qwen4_gdn_factors": &g.chunks.factors, "qwen4_gdn_propagate": &g.chunks.propagate,
+		} {
+			*out, err = program.KernelWithScratch(name)
+			if err != nil {
+				return nil, err
+			}
+			scratch = max(scratch, (*out).PrivateSize)
+		}
+		g.chunkResident = min(residentGroups(g.chunks.begin), residentGroups(g.chunks.resume))
 		g.targetGroups = min(g.targetGroups, residentGroups(g.gws.forward), residentGroups(g.gws.prefillSpan))
 		g.draftGroups = min(g.draftGroups, residentGroups(g.gws.contextKV), residentGroups(g.gws.propose))
 		scratch = max(scratch, g.gws.forward.PrivateSize, g.gws.prefillSpan.PrivateSize, g.gws.contextKV.PrivateSize, g.gws.propose.PrivateSize)
@@ -181,6 +198,7 @@ func (g *GPU) copy(src, dst, size uint64) error {
 type promptSlot struct{ embedding, engram *kfd.Buffer }
 
 type Engine struct {
+	chunkedGDN                              bool
 	promptSlots                             [2]promptSlot
 	deviceTrace, deviceRoutes, deviceLogits *kfd.Buffer
 	routeFile                               *os.File
@@ -646,9 +664,44 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom
 	return nil
 }
 
+// EnableChunkedGDN selects 32-position GDN blocks for eligible prefill tiles.
+// The packed convolution uses fifteen wave64s for each of 32 value heads.
+func (e *Engine) EnableChunkedGDN() error {
+	if !e.hardwareVerifier || e.targetGroups != 120 || e.chunkResident < e.targetGroups {
+		return fmt.Errorf("32-position GDN chunks require a 120-workgroup hardware barrier")
+	}
+	e.chunkedGDN = true
+	return nil
+}
+
+func (e *Engine) prefillChunks(arg runArgs) error {
+	span := e.chunks.begin
+	for layer := int32(0); layer < 40; layer++ {
+		arg.End = layer + 1
+		enqueue(e.GPU, span, e.targetGroups, &arg)
+		arg.First = layer
+		span = e.chunks.resume
+		if layer%4 == 3 {
+			enqueue(e.GPU, e.sparsePrefill, min(uint32(arg.Count)*2, e.groups*32), &arg)
+		} else {
+			// A 512-thread block prepares a key head for its two value heads.
+			groups := uint32(arg.Count/32) * 16
+			e.q.Submit(&kfd.Dispatch{Kernel: e.chunks.factors, Grid: [3]uint32{groups * 512, 1, 1},
+				Block: [3]uint16{512, 1, 1}, Args: unsafe.Pointer(&arg), ArgSize: unsafe.Sizeof(arg),
+				Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem})
+			enqueue(e.GPU, e.chunks.propagate, 32*4, &arg)
+		}
+	}
+	return dispatch(e.GPU, span, e.targetGroups, &arg)
+}
+
 // Keep the three GDN layers, projections, MoE, and residuals in one span.
 // Hand off only the selected KV reads to the independent sparse-attention grid.
 func (e *Engine) prefillSpans(arg runArgs) error {
+	if e.chunkedGDN && arg.Count >= 1024 && arg.Count%32 == 0 &&
+		uint64(arg.Count)*e.gdnInputBytes <= 256*uint64(arg.Stride)*4 {
+		return e.prefillChunks(arg)
+	}
 	// Submit copies each argument block and orders GPU writes before the next
 	// dispatch. The host consumes the tile only after the final span.
 	for layer := int32(3); layer < 40; layer += 4 {

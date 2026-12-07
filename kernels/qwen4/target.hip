@@ -4,6 +4,9 @@
 using namespace q4;
 
 #ifndef QWEN4_VERIFY_ROWS
+#ifdef QWEN4_GWS
+#include "gdn_chunk.h"
+#endif
 extern "C" __global__ void qwen4_gws_init(uint32_t limit) {
   if (threadIdx.x < 64)
     __builtin_amdgcn_ds_gws_init(limit, 0);
@@ -23,10 +26,10 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
 #endif
 // A long prefill span resumes at a QSA output and ends at the next QSA selection.
 // The short target completes every layer in one dispatch.
-template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
+template <bool Span, bool ChunkGDN = false> __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
   Row *r = run.r;
   uint32_t epoch = initial_epoch(run.barrier);
-  if (run.first == 0) {
+  if (run.first == 0 && !resume) {
     if (!Span && run.priorState) {
       // GDN writes every state cell. Only the short history rings need a copy.
       constexpr size_t state = 30 * 32 * 128 * 128;
@@ -46,7 +49,9 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
   bool updateOnEntry = false;
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
-    if (Span && i == run.first && i % 4 == 3) {
+    if (ChunkGDN && resume && i == run.first && i % 4 != 3) {
+      gdn<false, true>(layer, run, i, epoch);
+    } else if (Span && i == run.first && i % 4 == 3) {
       qsa_output(layer, run, i, epoch);
     } else {
       if (run.ticks && !tid())
@@ -74,7 +79,9 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
         qsa_attention(run, i, epoch);
         qsa_output(layer, run, i, epoch);
       } else {
-        gdn(layer, run, i, epoch);
+        gdn<ChunkGDN>(layer, run, i, epoch);
+        if constexpr (ChunkGDN)
+          return;
       }
     }
     if (run.ticks && !tid())
@@ -113,6 +120,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run) {
   forward_layers<true>(run);
 }
+#ifdef QWEN4_GWS
+// The first span embeds the input. Later spans resume after state propagation
+// or sparse attention. Both entries use the target megakernel's resident grid.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_chunk_begin(Run run) {
+  forward_layers<true, true>(run);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_chunk_resume(Run run) {
+  forward_layers<true, true>(run, true);
+}
+#endif
 // This pass has no grid-wide barrier. All (query, KV-head) jobs are independent.
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_sparse_prefill(Run run) {
   sparse_prefill_jobs(run, run.cache->q[run.first / 4]);

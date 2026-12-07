@@ -26,6 +26,25 @@
 
 在已分项的目标层算子中，GDN 输入投影在两个阶段都用时最长。prefill 为 34.58 秒，decode 为 1.09 秒。
 
+### 可选的 32 位置 GDN 分块
+
+使用 `-gdn-chunk32` 选择分块 prefill。每块含 32 个位置。一个工作组为共用同一组 Q、K 的两个值头同时计算内积和三角方程。下一个工作组将 32 列状态保留在寄存器中，顺序处理整段输入。因子使用当前层空闲的专家工作区。块末状态按最近偶数舍入至 FP16。点积在 FP32 中累加。短输入、短验证和长输入的不足块仍走原路径。[FLA 分块前向](https://github.com/fla-org/flash-linear-attention/blob/27ca0b8323154cdfb05c295e95939094ff8cc207/fla/ops/gated_delta_rule/chunk_fwd.py) · [FlashQLA 融合实现](https://github.com/QwenLM/FlashQLA/blob/ba07c7820eb065a202a125c07a3595a246f62572/flash_qla/ops/gated_delta_rule/chunk/hopper/fused_fwd.py)
+
+| 320K，1,024 个输出 | 默认递推 | 32 位置分块，含分项计时 |
+| --- | ---: | ---: |
+| Prefill 有效 tok/s | 1,613.46 | 1,639.93 |
+| Decode 有效 tok/s | 95.46 | 91.12 |
+| Prefill 的 GDN 状态计算，秒 | 14.75 | 11.28 |
+| Prefill 的 GDN 输入投影，秒 | 34.58 | 34.59 |
+| 每个完整 prefill 工作块的目标调度次数 | 21 | 111 |
+| DFlash2 接受数 / 验证候选数 | 601 / 1,250 | 610 / 1,372 |
+
+分块版本的端到端结果为本次路由上限的 38.3% / 34.6%。三个核对码均正确，后续生成文本发生变化。两条短请求各通过 12 个串行 token 的对照。分块版本的板卡采样峰值为 32,613.84 MiB。原始文件位于 `models/qwen4-bench/wy-prefill-shared-gram/`。在第 2 层的 7,168 个位置和全部 32 个值头上，零初态的输出相对 L2 误差为 0.381%，末态为 0.340%。默认设置使用逐位置递推。
+
+关闭分项计时后，正式构建在同三条请求上复测。MATH 为 578.99 / 150.98 tok/s，GPQA 为 1,034.04 / 142.86 tok/s，320K 为 1,639.98 / 90.70 tok/s。长请求的 DFlash2 在 416 轮中接受 607 / 1,361 个候选。三条请求的 1,472 个输出 token 与上表分块运行逐项相同。板卡采样峰值为 32,609.24 MiB，系统可用 RAM 最低为 10.69 GiB。原始文件位于 `models/qwen4-bench/wy-release/`。
+
+FlashInfer 的多位置验证接口将中间状态处理和已接受前缀的提交分开。当前引擎在 MI50 上保留每个候选的更新量，拒绝后重放已接受的更新。对 QSA，当前内核使用分块在线 softmax，在 top-k 边界的分数桶内做精确筛选。[FlashInfer 的 GDN 和提交接口](https://docs.flashinfer.ai/api/gdn_decode.html) · [DeepSelect 的筛选实现](https://github.com/deepseek-ai/DeepSelect/blob/main/docs/DeepSelect-deep-dive.md)
+
 ### 初始基线与历次测量
 
 原生 Go/KFD 引擎已在 MI50 上加载完整模型包。可用总显存为 32,752 MiB。硬件微基准中，256 MiB 顺序读取的中位带宽为 646 GB/s。INT8 点积、FP16 点积和 FP32 FMA 的实测速率分别为 45.17 TOP/s、24.43 TFLOP/s 和 12.11 TFLOP/s。模型吞吐另用请求墙钟计时。

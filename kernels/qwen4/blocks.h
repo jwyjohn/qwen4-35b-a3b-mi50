@@ -537,6 +537,7 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   }
   sync(f, e);
 }
+template <bool Pause = false, bool Resume = false>
 __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
   Row *r = run.r;
@@ -545,75 +546,79 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   int idx = layer - layer / 4;
   H *conv = run.cache->conv + idx * 3 * 8192;
   H *state = run.cache->gdn + size_t(idx) * 32 * 128 * 128;
-  linear_panel<D, 8192>(l.w[GQKV], r->panelInput, r->a, n);
-  linear_panel<D, 4096>(l.w[GZ], r->panelInput, r->b, n);
-  small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
-  small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
-  sync(f, e);
-  mark_stage(run, layer, 0);
-  // All original QKV rows remain available until the tile finishes. Process
-  // time and channels together. Save the most recent three inputs afterwards.
   bool packed = packed_gdn_input(run);
-  if (n <= 8)
-    short_gdn_convolution(l, run, conv, idx);
-  else if (packed)
-    pack_gdn_convolution(l, run, conv);
-  else
-    for (int i = tid(); i < n * 8192; i += nt()) {
-      int t = i / 8192, ch = i % 8192;
-      float in = r[t].a[ch];
-      const H *w = l.w[GCONV] + ch * 4;
-      float v = in * __half2float(w[3]);
+  if constexpr (!Resume) {
+    linear_panel<D, 8192>(l.w[GQKV], r->panelInput, r->a, n);
+    linear_panel<D, 4096>(l.w[GZ], r->panelInput, r->b, n);
+    small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
+    small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
+    sync(f, e);
+    mark_stage(run, layer, 0);
+    // All original QKV rows remain available until the tile finishes. Process
+    // time and channels together. Save the most recent three inputs afterwards.
+    if (n <= 8)
+      short_gdn_convolution(l, run, conv, idx);
+    else if (packed)
+      pack_gdn_convolution(l, run, conv);
+    else
+      for (int i = tid(); i < n * 8192; i += nt()) {
+        int t = i / 8192, ch = i % 8192;
+        float in = r[t].a[ch];
+        const H *w = l.w[GCONV] + ch * 4;
+        float v = in * __half2float(w[3]);
 #pragma unroll
-      for (int k = 0; k < 3; k++) {
-        int prior = t - 3 + k, pos = run.start + prior;
-        if (pos >= 0) {
-          float x = prior >= 0 ? r[prior].a[ch] : __half2float(conv[(pos % 3) * 8192 + ch]);
-          v += x * __half2float(w[k]);
+        for (int k = 0; k < 3; k++) {
+          int prior = t - 3 + k, pos = run.start + prior;
+          if (pos >= 0) {
+            float x = prior >= 0 ? r[prior].a[ch] : __half2float(conv[(pos % 3) * 8192 + ch]);
+            v += x * __half2float(w[k]);
+          }
+        }
+        r[t].gu[ch] = fp16(silu(v));
+        if (run.verify)
+          run.verify[t].conv[idx][ch] = H(in);
+      }
+    for (int i = tid(); i < n * 32; i += nt()) {
+      Row &a = r[i / 32];
+      int h = i % 32;
+      float x = a.alpha[h] + __half2float(l.w[GDT][h]);
+      a.alpha[h] = expf(-expf(__half2float(l.w[GALOG][h])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
+      a.beta[h] = sig(a.beta[h]);
+      if (packed) {
+        auto &block = reinterpret_cast<GDNBlock *>(run.scores)[(h / 2) * n + i / 32];
+        block.alpha[h % 2] = a.alpha[h];
+        block.beta[h % 2] = a.beta[h];
+      }
+      if (run.verify)
+        run.verify[i / 32].alpha[idx][h] = a.alpha[h];
+    }
+    sync(f, e);
+    for (int i = tid(); i < min(n, 3) * 8192; i += nt()) {
+      int t = n - min(n, 3) + i / 8192, ch = i % 8192;
+      conv[((run.start + t) % 3) * 8192 + ch] = H(r[t].a[ch]);
+    }
+    if (!packed && n > 8)
+      for (int i = wave(); i < n * 32; i += waves()) {
+        int t = i / 32, stream = i % 32;
+        float *p = r[t].gu + stream * 128;
+        float v = 0;
+        for (int j = lane(); j < 128; j += 64)
+          v = fmaf(p[j], p[j], v);
+        float scale = rsqrtf(sum(v) + 1e-6f);
+        for (int j = lane(); j < 128; j += 64) {
+          p[j] *= scale;
+          if (run.verify && stream >= 16)
+            run.verify[t].key[idx][(stream - 16) * 128 + j] = p[j];
         }
       }
-      r[t].gu[ch] = fp16(silu(v));
-      if (run.verify)
-        run.verify[t].conv[idx][ch] = H(in);
-    }
-  for (int i = tid(); i < n * 32; i += nt()) {
-    Row &a = r[i / 32];
-    int h = i % 32;
-    float x = a.alpha[h] + __half2float(l.w[GDT][h]);
-    a.alpha[h] = expf(-expf(__half2float(l.w[GALOG][h])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
-    a.beta[h] = sig(a.beta[h]);
-    if (packed) {
-      auto &block = reinterpret_cast<GDNBlock *>(run.scores)[(h / 2) * n + i / 32];
-      block.alpha[h % 2] = a.alpha[h];
-      block.beta[h % 2] = a.beta[h];
-    }
-    if (run.verify)
-      run.verify[i / 32].alpha[idx][h] = a.alpha[h];
-  }
-  sync(f, e);
-  for (int i = tid(); i < min(n, 3) * 8192; i += nt()) {
-    int t = n - min(n, 3) + i / 8192, ch = i % 8192;
-    conv[((run.start + t) % 3) * 8192 + ch] = H(r[t].a[ch]);
-  }
-  if (!packed && n > 8)
-    for (int i = wave(); i < n * 32; i += waves()) {
-      int t = i / 32, stream = i % 32;
-      float *p = r[t].gu + stream * 128;
-      float v = 0;
-      for (int j = lane(); j < 128; j += 64)
-        v = fmaf(p[j], p[j], v);
-      float scale = rsqrtf(sum(v) + 1e-6f);
-      for (int j = lane(); j < 128; j += 64) {
-        p[j] *= scale;
-        if (run.verify && stream >= 16)
-          run.verify[t].key[idx][(stream - 16) * 128 + j] = p[j];
-      }
-    }
-  if (n > 8)
+    if (n > 8)
+      sync(f, e);
+    mark_stage(run, layer, 1);
+    if constexpr (Pause)
+      return;
+    gdn_recurrent(run, state, idx);
     sync(f, e);
-  mark_stage(run, layer, 1);
-  gdn_recurrent(run, state, idx);
-  sync(f, e);
+  }
   mark_stage(run, layer, 2);
   for (int i = wave(); i < n * 32; i += waves()) {
     Row &a = r[i / 32];
