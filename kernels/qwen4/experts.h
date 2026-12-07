@@ -196,7 +196,7 @@ template <bool Down, int W, bool Cached, bool SingleRoute = false>
 __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pairs)[W], int used, int panel) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024;
   int col = 64 * panel + lane();
-  auto base = reinterpret_cast<const uint8_t *>(weights) + expert_panel_base((expert * N + col) / 64, K / 32);
+  auto base = reinterpret_cast<const uint8_t *>(weights) + expert_panel_base((expert * N + col) / 64, K / 32, expert);
   float accum[W] = {};
   const int8_t *src[W];
 #pragma unroll

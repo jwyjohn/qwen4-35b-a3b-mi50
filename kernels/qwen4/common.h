@@ -17,8 +17,9 @@ constexpr int draftPanelOffset = 80 + 4 * 7 * 16;
 static_assert(draftPanelSize % 64 == 0 && Vocab % draftPanelSize == 0);
 // Consecutive 64-channel expert panels read the same G32 group together.
 constexpr int expertPanels = 8;
-__device__ __forceinline__ size_t expert_panel_base(int panel, int groups) {
-  return (size_t(panel / expertPanels) * groups * expertPanels + panel % expertPanels) * 1152;
+constexpr int expertPadding = 128;
+__device__ __forceinline__ size_t expert_panel_base(int panel, int groups, int expert) {
+  return (size_t(panel / expertPanels) * groups * expertPanels + panel % expertPanels) * 1152 + size_t(expert) * expertPadding;
 }
 constexpr int NW = 4; // four wave64s per workgroup
 // Fixed-width verifier code objects use the same target source and ABI.

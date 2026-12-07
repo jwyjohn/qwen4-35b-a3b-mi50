@@ -23,6 +23,7 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
     out[7] = __builtin_offsetof(Row, projectedGDN);
     out[8] = draftPanelSize;
     out[9] = draftPanelOffset;
+    out[10] = expertPadding;
   }
 }
 
@@ -318,7 +319,7 @@ extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int ro
       offset = size_t(out) * 1152;
       lane = g;
     } else if (layout == 1)
-      offset = expert_panel_base(out / 64, groups) + g * expertPanels * 1152;
+      offset = expert_panel_base(out / 64, groups, out / (width == D ? 1024 : D)) + g * expertPanels * 1152;
     else
       offset = (size_t(out / 64) * groups + g) * 1152;
     uint8_t *tile = dst + offset;

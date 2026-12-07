@@ -53,7 +53,7 @@ type GPU struct {
 	sparsePrefill                     *kfd.Kernel
 	initGWS                           *kfd.Kernel
 	hardwareVerifier                  bool
-	gdnInputBytes                     uint64
+	gdnInputBytes, expertPadding      uint64
 	shape                             [6]uint64
 	groups, targetGroups, draftGroups uint32
 }
@@ -205,6 +205,7 @@ func OpenGPU() (*GPU, error) {
 		return nil, fmt.Errorf("draft vocabulary ABI mismatch: GPU panel size %d, offset %d", panelSize, panelOffset)
 	}
 	g.gdnInputBytes = binary.LittleEndian.Uint64(sizes.Bytes()[48:])
+	g.expertPadding = binary.LittleEndian.Uint64(sizes.Bytes()[80:])
 	g.projection.rowOffset = binary.LittleEndian.Uint64(sizes.Bytes()[56:])
 	if g.projection.rowOffset == 0 || g.projection.rowOffset+gdnProjectionWidth*2 > g.shape[0] || g.gdnInputBytes == 0 || g.shape[3] != uint64(unsafe.Sizeof(runArgs{})) || g.shape[0] < 4*8192 || g.shape[4] != uint64(len(strings.Split(strings.TrimSpace(kernels.Qwen4LayerFields), "\n"))) {
 		return nil, fmt.Errorf("Go/HIP ABI mismatch: %v", g.shape)
@@ -350,86 +351,103 @@ func (e *Engine) loadWeights(dir string) error {
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool { return e.Model.Tensors[keys[i]].Offset < e.Model.Tensors[keys[j]].Offset })
-	// Keep a tensor contiguous. Adjacent tensors share a KFD allocation.
-	for len(keys) > 0 {
-		begin := e.Model.Tensors[keys[0]].Offset
-		count := 1
-		for count < len(keys) {
-			t := e.Model.Tensors[keys[count]]
-			if t.Offset+t.Size-begin > 1<<30 {
-				break
-			}
-			count++
-		}
-		last := e.Model.Tensors[keys[count-1]]
-		size := uint64(last.Offset + last.Size - begin)
-		dst, err := e.d.Alloc(size, kfd.VRAM)
-		if err != nil {
-			return fmt.Errorf("weight %s: %w", keys[0], err)
-		}
-		for off := uint64(0); off < size; {
-			n := min(size-off, e.staging.Size)
-			if _, err := f.ReadAt(e.staging.Bytes()[:n], begin+int64(off)); err != nil {
-				return err
-			}
-			if err := e.copy(e.staging.VA, dst.VA+off, n); err != nil {
-				return err
-			}
-			off += n
-		}
-		for _, key := range keys[:count] {
-			e.addr[key] = dst.VA + uint64(e.Model.Tensors[key].Offset-begin)
-		}
-		keys = keys[count:]
-	}
-	// Reorder each 64-output panel on the device. Only one bounded transfer
-	// buffer is needed while changing from the portable on-disk layout.
+	// Upload one bounded chunk at a time. Transform weights directly into their final allocation.
 	scratch, err := e.d.Alloc(16<<20, kfd.VRAM)
 	if err != nil {
 		return err
 	}
-	for key, t := range e.Model.Tensors {
-		if e.addr[key] == 0 {
+	for len(keys) > 0 {
+		begin := e.Model.Tensors[keys[0]].Offset
+		var size, padding uint64
+		count := 0
+		for _, key := range keys {
+			t := e.Model.Tensors[key]
+			extra := e.weightPadding(t)
+			end := uint64(t.Offset+t.Size-begin) + padding + extra
+			if count != 0 && end > 1<<30 {
+				break
+			}
+			padding += extra
+			size = end
+			count++
+		}
+		dst, err := e.d.Alloc(size, kfd.VRAM)
+		if err != nil {
+			return fmt.Errorf("weight %s: %w", keys[0], err)
+		}
+		padding = 0
+		for _, key := range keys[:count] {
+			t := e.Model.Tensors[key]
+			addr := dst.VA + uint64(t.Offset-begin) + padding
+			if err := e.uploadWeight(f, key, t, addr, scratch); err != nil {
+				return fmt.Errorf("weight %s: %w", key, err)
+			}
+			e.addr[key] = addr
+			padding += e.weightPadding(t)
+		}
+		keys = keys[count:]
+	}
+	return nil
+}
+
+func (e *Engine) weightPadding(t Tensor) uint64 {
+	if t.Format == "w4g32" && len(t.Shape) == 3 {
+		return uint64(t.Shape[0]) * e.expertPadding
+	}
+	return 0
+}
+
+func (e *Engine) uploadWeight(f *os.File, key string, t Tensor, dst uint64, scratch *kfd.Buffer) error {
+	width := t.Shape[len(t.Shape)-1]
+	rowBytes := uint64(width / 32 * 18)
+	alignRows := 64
+	var layout int32
+	var kernel *kfd.Kernel
+	switch {
+	case t.Format == "w4g32" && len(t.Shape) == 3:
+		kernel, layout, alignRows = e.repack, 1, t.Shape[1]
+	case t.Format == "w4g32" && t.Shape[0] >= 64:
+		kernel = e.repack
+	case t.Format == "w4g32" && (strings.HasSuffix(key, ".linear_attn.in_proj_a.weight") || strings.HasSuffix(key, ".linear_attn.in_proj_b.weight")):
+		kernel, layout, alignRows = e.repack, 2, 1
+	case panelWeight(key, t):
+		kernel, layout = e.fp16Panel, panelShift(t)
+		rowBytes = uint64(width * 2)
+	}
+
+	chunk := e.staging.Size
+	var unit uint64
+	if kernel != nil {
+		unit = rowBytes * uint64(alignRows)
+		chunk = min(chunk, scratch.Size) / unit * unit
+		if chunk == 0 {
+			return fmt.Errorf("repack unit of %d bytes exceeds the upload buffer", unit)
+		}
+	}
+	for off := uint64(0); off < uint64(t.Size); off += chunk {
+		n := min(chunk, uint64(t.Size)-off)
+		if _, err := f.ReadAt(e.staging.Bytes()[:n], t.Offset+int64(off)); err != nil {
+			return err
+		}
+		if kernel == nil {
+			if err := e.copy(e.staging.VA, dst+off, n); err != nil {
+				return err
+			}
 			continue
 		}
-		kind := e.repack
-		var layout int32
-		alignRows := 64
-		width := t.Shape[len(t.Shape)-1]
-		rowBytes := uint64(width / 32 * 18)
-		if t.Format == "w4g32" && len(t.Shape) == 2 && t.Shape[0] < 64 {
-			if !strings.HasSuffix(key, ".linear_attn.in_proj_a.weight") && !strings.HasSuffix(key, ".linear_attn.in_proj_b.weight") {
-				continue // Other narrow matrices use the portable G32 rows.
-			}
-			layout = 2 // Each GDN gate output exposes its 64 consecutive input groups to a wave.
-			alignRows = 1
-		} else if t.Format == "w4g32" && len(t.Shape) == 3 {
-			layout = 1 // Interleave eight panels. Keep each expert in one piece.
-			alignRows = t.Shape[1]
-		} else if t.Format != "w4g32" {
-			if !panelWeight(key, t) {
-				continue
-			}
-			kind = e.fp16Panel
-			layout = panelShift(t)
-			rowBytes = uint64(width * 2)
+		if err := e.copy(e.staging.VA, scratch.VA, n); err != nil {
+			return err
 		}
-
-		rows := int(uint64(t.Size) / rowBytes)
-		chunk := int(scratch.Size/rowBytes) / alignRows * alignRows
-		for first := 0; first < rows; first += chunk {
-			count := min(chunk, rows-first)
-			addr := e.addr[key] + uint64(first)*rowBytes
-			args := struct {
-				Src, Dst            uint64
-				Rows, Width, Layout int32
-			}{addr, scratch.VA, int32(count), int32(width), layout}
-			if err = dispatch(e.GPU, kind, e.groups*16, &args); err != nil {
-				return err
-			}
-			if err = e.copy(scratch.VA, addr, uint64(count)*rowBytes); err != nil {
-				return err
-			}
+		addr := dst + off
+		if e.weightPadding(t) != 0 {
+			addr += off / unit * e.expertPadding
+		}
+		args := struct {
+			Src, Dst            uint64
+			Rows, Width, Layout int32
+		}{scratch.VA, addr, int32(n / rowBytes), int32(width), layout}
+		if err := dispatch(e.GPU, kernel, e.groups*16, &args); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -10,6 +10,12 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### 路由专家在显存中的起始地址
+
+相邻 W4 专家之间留出 128 字节。全部 72 个矩阵共增加 2.25 MiB。加载器每次读取最多 16 MiB，直接重排到最终地址。磁盘权重包沿用原格式。该布局参考了 Vega 上量化矩阵步长对 HBM 访问的影响。[gfx906 权重布局实现](https://github.com/sixvolts/llamacpp-gfx906-furnace/blob/9e48825174260fe90190fbfeb80db46e024bcfe9/ggml/src/ggml-cuda/repack-gcn.cuh)
+
+重放第 17 层路由，两行和三行的 gate/up 分别从 28.26、35.10 降到 27.36、34.32 µs。用相同的 320K 前缀和 233 轮固定宽度生成 512 个输出。原布局两次为 128.89、128.46 tok/s，新布局为 129.15、128.67 tok/s。平均差约 0.18%，小于两轮之间的波动。各次均接受 278 / 590 个候选，512 个输出 ID 全部一致。长输入前 14,464 个位置的词表分数、GDN 状态和 KV 摘要与上版相同。
+
 ### DFlash2 验证宽度
 
 每轮根据已测的草稿时间、目标时间和候选接受率计算各宽度的预期吞吐量。选择达到最高估算值 98% 的最短验证块。目标模型仍逐项核对候选。
