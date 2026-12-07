@@ -264,6 +264,38 @@ __device__ void quantize_expert_activation(Row *r, int n) {
     __syncthreads();
   }
 }
+// One wave keeps the 512 intermediate activations in registers through INT8 packing.
+__device__ void quantize_prompt_experts(Row *rows, int n) {
+  for (int route = wave(); route < n * 8; route += waves()) {
+    int slot = route % 8;
+    Row &r = rows[route / 8];
+    auto gate = reinterpret_cast<const float4 *>(r.gu + slot * 1024);
+    auto output = reinterpret_cast<uint32_t *>(r.qm + slot * 512);
+    float value[2][4], peak = 0.f;
+#pragma unroll
+    for (int part = 0; part < 2; part++) {
+      int pos = part * 64 + lane();
+      float4 a = gate[pos], b = gate[128 + pos];
+      float x[4] = {a.x, a.y, a.z, a.w}, y[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        value[part][j] = fp16(silu(x[j]) * y[j]);
+        peak = fmaxf(peak, fabsf(value[part][j]));
+      }
+    }
+    float scale = maxval(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+    if (!lane())
+      r.midScale[slot] = scale;
+#pragma unroll
+    for (int part = 0; part < 2; part++) {
+      uint32_t bytes = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        bytes |= uint32_t(quantized_byte(value[part][j], inv)) << (j * 8);
+      output[part * 64 + lane()] = bytes;
+    }
+  }
+}
 // A 16-bit ordered score and an inverted 8-bit expert ID fit exactly
 // in the FP32 wave reduction. Equal scores select the smaller expert ID.
 __device__ unsigned ranked_router_score(float score, int id) {
@@ -379,11 +411,17 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
       run.routes[layer * n * 8 + i] = uint8_t(r[i / 8].ids[i % 8]);
   linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
   bool wide = n >= 192;
+  // These prompts route only a few token/slot pairs to most experts.
+  bool smallGroups = !high && n >= 32 && n < 512;
   if (n > 8) {
     if (n >= 2048)
-      group_experts<64>(r, n, plan);
+      parallel_experts<64>(r, n, plan, f, e);
     else if (n >= 1024)
-      group_experts<32>(r, n, plan);
+      parallel_experts<32>(r, n, plan, f, e);
+    else if (n >= 512)
+      parallel_experts<16>(r, n, plan, f, e);
+    else if (smallGroups)
+      group_experts<8>(r, n, plan);
     else if (wide)
       group_experts<16>(r, n, plan);
     else
@@ -403,6 +441,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     wide_w4<false, 64, 128>(l.w[GATEUP], r, plan);
   else if (n >= 1024)
     wide_w4<false, 32>(l.w[GATEUP], r, plan);
+  else if (smallGroups)
+    wide_w4<false, 8, 128>(l.w[GATEUP], r, plan);
   else if (wide)
     wide_w4<false, 16>(l.w[GATEUP], r, plan);
   else if (!high && n <= 8)
@@ -416,8 +456,11 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   sync(f, e);
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4 + 1] = __builtin_amdgcn_s_memrealtime();
-  if (!high && n <= 8) {
-    quantize_expert_activation(r, n);
+  if (!high) {
+    if (n <= 8)
+      quantize_expert_activation(r, n);
+    else
+      quantize_prompt_experts(r, n);
     sync(f, e);
   } else {
     for (int i = tid(); i < n * 8 * 512; i += nt()) {
@@ -426,14 +469,6 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
       a.mid[k * 512 + j] = fp16(silu(a.gu[k * 1024 + j]) * a.gu[k * 1024 + 512 + j]);
     }
     sync(f, e);
-    if (!high) {
-      for (int i = wave(); i < n * 8; i += waves()) {
-        Row &a = r[i / 8];
-        int k = i % 8;
-        quant(a.mid + k * 512, a.qm + k * 512, &a.midScale[k], 512);
-      }
-      sync(f, e);
-    }
   }
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4 + 2] = __builtin_amdgcn_s_memrealtime();
@@ -449,6 +484,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     wide_w4<true, 64, 128>(l.w[DOWN], r, plan);
   else if (n >= 1024)
     wide_w4<true, 32>(l.w[DOWN], r, plan);
+  else if (smallGroups)
+    wide_w4<true, 8, 128>(l.w[DOWN], r, plan);
   else if (wide)
     wide_w4<true, 16>(l.w[DOWN], r, plan);
   else if (!high && n <= 8)

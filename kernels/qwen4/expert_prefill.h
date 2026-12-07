@@ -7,13 +7,14 @@ template <bool Down, int Rows, int Cols, int Width>
 __device__ __forceinline__ void w4_expert_tile(const H *weights, Row *rows, const ExpertGroupT<Width> &g,
                                                int panel) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024, Tiles = N / 64;
-  constexpr int nr = Cols / 16, mr = Rows / 16;
+  constexpr int columnLanes = Rows == 8 ? 32 : 16, rowLanes = 256 / columnLanes;
+  constexpr int nr = Cols / columnLanes, mr = Rows / rowLanes;
   static_assert((4 * 8 * (Cols + Rows) + 4 * Cols) * sizeof(uint32_t) <= 32768);
   auto data = workgroup_scratch();
   auto w = reinterpret_cast<uint32_t (*)[8][Cols]>(data);
   auto x = reinterpret_cast<uint32_t (*)[8][Rows]>(data + 4 * 8 * Cols);
   auto scale = reinterpret_cast<float (*)[Cols]>(data + 4 * 8 * (Cols + Rows));
-  int lid = threadIdx.x, t = lid / 16, col = (lid % 16) * nr;
+  int lid = threadIdx.x, t = lid / columnLanes, col = (lid % columnLanes) * nr;
   const uint8_t *base = reinterpret_cast<const uint8_t *>(weights) +
                         size_t(g.expert * Tiles + panel * (Cols / 64)) * (K / 32) * 1152;
   float accum[mr][nr] = {};
@@ -50,7 +51,7 @@ __device__ __forceinline__ void w4_expert_tile(const H *weights, Row *rows, cons
         uint32_t activations[mr];
 #pragma unroll
         for (int r = 0; r < mr; r++)
-          activations[r] = x[h][j][t + r * 16];
+          activations[r] = x[h][j][t + r * rowLanes];
 #pragma unroll
         for (int off = 0; off < nr; off += 4) {
           uint4 v = *reinterpret_cast<const uint4 *>(&w[h][j][col + off]);
@@ -75,8 +76,8 @@ __device__ __forceinline__ void w4_expert_tile(const H *weights, Row *rows, cons
   }
 #pragma unroll
   for (int r = 0; r < mr; r++)
-    if (t + r * 16 < g.used) {
-      int pair = g.pairs[t + r * 16], slot = pair % 8;
+    if (t + r * rowLanes < g.used) {
+      int pair = g.pairs[t + r * rowLanes], slot = pair % 8;
       Row &dst = rows[pair / 8];
       auto *out = (Down ? dst.expert : dst.gu) + slot * N + panel * Cols + col;
       float sc = (Down ? dst.midScale[slot] : dst.xScale) / 16.f;

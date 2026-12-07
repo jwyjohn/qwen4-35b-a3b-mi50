@@ -402,6 +402,76 @@ __device__ __noinline__ void verifier_projection(const H *w, const uint32_t *x, 
     __syncthreads();
   }
 }
+// A 32-row tile supplies enough independent workgroups on short prompts.
+// Every group stages four K stripes. The dot products retain their original order.
+template <int Columns>
+__device__ __noinline__ void prompt_panel(const H *matrix, const uint32_t *input, float *output,
+                                          int width, int channels, int rows) {
+  constexpr int Rows = 32, outputs = Columns / 16;
+  auto weights = reinterpret_cast<uint32_t (*)[Columns]>(workgroup_scratch());
+  auto inputs = reinterpret_cast<uint32_t (*)[Rows]>(weights + 16);
+  int lid = threadIdx.x, rowBase = (lid / 16) * 2, column = (lid % 16) * outputs;
+  int panels = channels / Columns;
+  for (int job = blockIdx.x; job < ((rows + Rows - 1) / Rows) * panels; job += gridDim.x) {
+    int c0 = (job % panels) * Columns, t0 = (job / panels) * Rows;
+    int channel = lid % 64, stripe = lid / 64;
+    auto wp = fp16_panel(matrix, c0 + channel, width, 6) + stripe * 64;
+    auto xp = reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4, rows - 1))) + lid % 4;
+    uint4 left = wp[0], right = {}, activation = {};
+    if constexpr (Columns == 128)
+      right = wp[8 * width];
+    if (lid < Rows * 4)
+      activation = xp[0];
+    float accum[2][outputs] = {};
+    for (int start = 0; start < width; start += 32) {
+      stage_panel_vector(weights, stripe * 4, channel, left);
+      if constexpr (Columns == 128)
+        stage_panel_vector(weights, stripe * 4, channel + 64, right);
+      if (lid < Rows * 4)
+        stage_panel_vector(inputs, (lid % 4) * 4, lid / 4, activation);
+      __syncthreads();
+      if (start + 32 < width) {
+        wp += 256;
+        xp += 4;
+        left = wp[0];
+        if constexpr (Columns == 128)
+          right = wp[8 * width];
+        if (lid < Rows * 4)
+          activation = xp[0];
+        asm volatile("" : : "v"(left.x));
+      }
+#pragma unroll 4
+      for (int k = 0; k < 16; k++) {
+#pragma unroll
+        for (int j = 0; j < outputs; j += 4) {
+          uint4 w = *reinterpret_cast<const uint4 *>(&weights[k][column + j]);
+#pragma unroll
+          for (int t = 0; t < 2; t++) {
+            uint32_t x = inputs[k][rowBase + t];
+            float *a = accum[t] + j;
+            a[0] = dot2(w.x, x, a[0]);
+            a[1] = dot2(w.y, x, a[1]);
+            a[2] = dot2(w.z, x, a[2]);
+            a[3] = dot2(w.w, x, a[3]);
+          }
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < 2; t++) {
+      int index = t0 + rowBase + t;
+      if (index < rows) {
+#pragma unroll
+        for (int j = 0; j < outputs; j += 4) {
+          const float *a = accum[t] + j;
+          *reinterpret_cast<float4 *>(row(output, index) + c0 + column + j) =
+              make_float4(fp16(a[0]), fp16(a[1]), fp16(a[2]), fp16(a[3]));
+        }
+      }
+    }
+  }
+}
 // Keep dimensions constant inside the inner loops. Reuse one compiled operation
 // at every layer with that shape.
 template <int n, int m>
@@ -433,6 +503,11 @@ __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *
       short_projection<4>(w, x, out, n, m, rows);
     else
       short_projection<8>(w, x, out, n, m, rows);
+  } else if (rows >= 32 && rows < 128 && n >= 512 && m >= 2048) {
+    if constexpr (n <= 2048)
+      prompt_panel<128>(w, x, out, n, m, rows);
+    else
+      prompt_panel<64>(w, x, out, n, m, rows);
   } else if (rows >= 256 && n == 2048 && (m == 512 || m == 256))
     large_panel<0, 4, 4>(w, x, out, n, m, rows);
   else if (rows >= 256 && n == 256 && m == 8192)

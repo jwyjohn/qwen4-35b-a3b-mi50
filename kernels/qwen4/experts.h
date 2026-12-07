@@ -43,6 +43,64 @@ template <int Width = 4> __device__ void group_experts(Row *r, int n, int *plan)
       g.pairs[j] = order[cursors[lid] - counts[lid] + off + j];
   }
 }
+// Count each expert's routes per chunk, then scatter the token/slot pairs
+// into fixed-width records. Each pair has a unique destination.
+template <int Width>
+__device__ __noinline__ void parallel_experts(Row *rows, int n, int *plan, uint32_t *flags, uint32_t &epoch) {
+  constexpr int Chunk = 1024;
+  int lid = threadIdx.x, total = n * 8, chunks = (total + Chunk - 1) / Chunk;
+  int *rank = plan + size_t(n) * 64, *offset = rank + total;
+  int *bases = offset + chunks * 256, *counts = bases + 256;
+  auto local = reinterpret_cast<int *>(workgroup_scratch());
+  for (int chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
+    local[lid] = 0;
+    __syncthreads();
+    for (int i = lid; i < Chunk && chunk * Chunk + i < total; i += 256) {
+      int p = chunk * Chunk + i, id = rows[p / 8].ids[p % 8];
+      rank[p] = atomicAdd(local + id, 1);
+    }
+    __syncthreads();
+    offset[chunk * 256 + lid] = local[lid];
+    __syncthreads();
+  }
+  sync(flags, epoch);
+  if (!blockIdx.x) {
+    int sum = 0;
+    for (int chunk = 0; chunk < chunks; chunk++) {
+      int *entry = offset + chunk * 256 + lid, next = *entry;
+      *entry = sum;
+      sum += next;
+    }
+    counts[lid] = sum;
+    int records = (sum + Width - 1) / Width, prefix = records;
+#pragma unroll
+    for (int width = 1; width < 64; width *= 2) {
+      int v = __shfl_up(prefix, width);
+      if (lane() >= width)
+        prefix += v;
+    }
+    if (lane() == 63)
+      local[lid / 64] = prefix;
+    __syncthreads();
+    for (int i = 0; i < lid / 64; i++)
+      prefix += local[i];
+    bases[lid] = prefix - records;
+    if (lid == 255)
+      *plan = prefix;
+  }
+  sync(flags, epoch);
+  auto records = reinterpret_cast<ExpertGroupT<Width> *>(plan + 1);
+  for (int p = tid(); p < total; p += nt()) {
+    int id = rows[p / 8].ids[p % 8];
+    int at = offset[(p / Chunk) * 256 + id] + rank[p], slot = at % Width;
+    auto &record = records[bases[id] + at / Width];
+    record.pairs[slot] = p;
+    if (!slot) {
+      record.expert = id;
+      record.used = min(Width, counts[id] - at);
+    }
+  }
+}
 // A short verifier routes up to 64 (row,slot) pairs. Each bit identifies one pair.
 __device__ void group_verifier(Row *r, int rows, int *plan) {
   auto membership = workgroup_scratch();

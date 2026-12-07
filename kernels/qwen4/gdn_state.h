@@ -192,7 +192,7 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
 }
 __device__ bool packed_gdn_input(const Run &run) {
   verifier_rows(run.count);
-  return !run.verify && run.count >= 128 && waves() == 480 &&
+  return !run.verify && run.count >= 32 && waves() == 480 &&
          size_t(min(run.count, 256)) * run.scoreStride * sizeof(float) >=
              size_t(run.count) * 16 * sizeof(GDNBlock);
 }
