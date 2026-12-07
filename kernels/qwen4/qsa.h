@@ -22,6 +22,7 @@ __device__ void norm_head(float *p, const H *w, int d) {
     p[j] = fp16(p[j] * inv * (1.f + __half2float(w[j])));
 }
 __device__ void select_blocks(Run &run) {
+  verifier_rows(run.count);
   int *histogram = reinterpret_cast<int *>(workgroup_scratch()), *equalPrefix = histogram + 256;
   int &rank = equalPrefix[256];
   unsigned &prefix = workgroup_scratch()[513];
@@ -88,6 +89,7 @@ __device__ void select_blocks(Run &run) {
   }
 }
 __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
+  verifier_rows(run.count);
   int n = run.count;
   Row *r = run.r;
   auto f = run.barrier;
@@ -172,8 +174,10 @@ __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
     int groups = (window.start + window.count) / 4;
     if (groups <= 512)
       continue;
-    if (window.count >= 16)
-      tiled_index_scores(window, cache.index, groups);
+    if (window.count >= 128 && groups >= 8192)
+      tiled_index_scores<32, 128, 64>(window, cache.index, groups);
+    else if (window.count >= 16)
+      tiled_index_scores<16, 64, 32>(window, cache.index, groups);
     else
       short_index_scores(window, cache.index, groups);
     sync(f, epoch);

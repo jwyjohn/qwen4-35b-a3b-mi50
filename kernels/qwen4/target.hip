@@ -3,6 +3,7 @@
 #include "qsa.h"
 using namespace q4;
 
+#ifndef QWEN4_VERIFY_ROWS
 extern "C" __global__ void qwen4_geometry(uint64_t *out) {
   if (threadIdx.x == 0) {
     out[0] = sizeof(Row);
@@ -14,7 +15,12 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
   }
 }
 
+#endif
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
+#ifdef QWEN4_VERIFY_ROWS
+  if (run.count != QWEN4_VERIFY_ROWS || (run.logitFrom != 0 && run.logitFrom != run.count))
+    return;
+#endif
   Row *r = run.r;
   uint32_t epoch = initial_epoch(run.barrier);
   if (run.first == 0) {
@@ -64,6 +70,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
   }
 }
 
+#ifndef QWEN4_VERIFY_ROWS
 #include "draft.h"
 
 // Independent HBM bandwidth and register-resident arithmetic calibration.
@@ -160,3 +167,5 @@ extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int ro
     reinterpret_cast<uint4 *>(tile + 128)[lane] = result;
   }
 }
+
+#endif

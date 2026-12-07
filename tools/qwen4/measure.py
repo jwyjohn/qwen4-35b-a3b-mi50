@@ -16,14 +16,29 @@ def memory_fields(path):
     return result
 
 
+def sensor_value(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
 def measure(directory, device, command):
     directory.mkdir(parents=True, exist_ok=True)
+    monitor = next((device / "hwmon").glob("hwmon*"), None)
+    channels = {}
+    if monitor:
+        for name, unit in (("freq", "hz"), ("temp", "millic"), ("power", "uw")):
+            for label in sorted(monitor.glob(f"{name}[0-9]*_label")):
+                source = label.with_name(label.name.replace("_label", "_input"))
+                if source.exists():
+                    channels[f"{name}_{(sensor_value(label) or label.stem).lower()}_{unit}"] = source
     with (directory / "output.jsonl").open("x") as output, (directory / "engine.log").open("x") as log, (
         directory / "resources.csv"
     ).open("x", newline="") as samples:
         writer = csv.writer(samples)
         writer.writerow(("unix_ns", "vram_bytes", "gpu_busy_pct", "engine_rss_kib",
-                         "available_ram_kib", "swap_free_kib"))
+                         "available_ram_kib", "swap_free_kib", *channels))
         with subprocess.Popen(command, stdout=output, stderr=log) as child:
             try:
                 while child.poll() is None:
@@ -35,7 +50,7 @@ def measure(directory, device, command):
                     writer.writerow((time.time_ns(), (device / "mem_info_vram_used").read_text().strip(),
                                      (device / "gpu_busy_percent").read_text().strip(),
                                      proc.get("VmRSS", ["0"])[0], mem["MemAvailable"][0],
-                                     mem["SwapFree"][0]))
+                                     mem["SwapFree"][0], *(sensor_value(sensor) for sensor in channels.values())))
                     samples.flush()
                     try:
                         child.wait(timeout=1)

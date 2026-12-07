@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// The verifier uses different projections for up to four and up to eight
-// inputs. Learn both wall times and draft calibration within each request.
+// Measure the two-, four-, and eight-row verification paths within each request.
+// Estimate the number of admitted target outputs from observed draft edges.
 type verificationPolicy struct {
 	cost    [9]time.Duration
 	samples [9]int
@@ -42,28 +42,39 @@ func (p *verificationPolicy) observeCost(rows int, elapsed time.Duration) {
 }
 
 func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime time.Duration) int {
-	if rows <= 4 || p.samples[8] < 3 {
+	if rows <= 2 || p.samples[8] < 3 {
 		return rows
 	}
 	if p.samples[4] < 2 {
-		return 4
+		return min(rows, 4)
 	}
-	fullCost := p.cost[rows]
-	if fullCost == 0 {
-		fullCost = p.cost[4] + (p.cost[8]-p.cost[4])*time.Duration(rows-4)/4
+	if p.samples[2] < 2 {
+		return 2
 	}
-	var four float64
-	expected, survival := 1., 1.
+	var admitted [9]float64
+	admitted[1] = 1
+	survival := 1.
 	for i, c := range confidence[:rows-1] {
 		b := p.bins[confidenceBin(c)]
 		survival *= (4*float64(c) + float64(b.matches)) / (4 + float64(b.trials))
-		expected += survival
-		if i == 2 {
-			four = expected
+		admitted[i+2] = admitted[i+1] + survival
+	}
+	cost := p.cost[rows]
+	if cost == 0 {
+		low, high := 4, 8
+		if rows < 4 {
+			low, high = 2, 4
+		}
+		cost = p.cost[low] + (p.cost[high]-p.cost[low])*time.Duration(rows-low)/time.Duration(high-low)
+	}
+	best := rows
+	for _, width := range [...]int{4, 2} {
+		if width >= best {
+			continue
+		}
+		if admitted[width]*float64(cost+draftTime) > 1.03*admitted[best]*float64(p.cost[width]+draftTime) {
+			best, cost = width, p.cost[width]
 		}
 	}
-	if four*float64(fullCost+draftTime) > 1.03*expected*float64(p.cost[4]+draftTime) {
-		return 4
-	}
-	return rows
+	return best
 }

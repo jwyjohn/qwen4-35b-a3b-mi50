@@ -26,6 +26,7 @@ __device__ float packed_dot8(uint4 w, uint4 x, float v) {
 }
 // Pack each activation once. Several projections of the same hidden state share it.
 __device__ void pack_input(float *x, uint32_t *out, int n, int rows, uint32_t *f, uint32_t &e) {
+  verifier_rows(rows);
   for (int i = tid(); i < rows * (n / 8); i += nt()) {
     int t = i / (n / 8), k = i % (n / 8);
     reinterpret_cast<uint4 *>(row(out, t))[k] = read_activation8(row(x, t) + k * 8);
@@ -35,6 +36,7 @@ __device__ void pack_input(float *x, uint32_t *out, int n, int rows, uint32_t *f
 template <int Width, int Cols, bool Raw = false, int Physical = Cols, bool Cached = false>
 __device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float *out, int n, int m, int rows,
                                             const float *factors = nullptr) {
+  verifier_rows(rows);
   constexpr int shards = 64 / Cols;
   auto cache = reinterpret_cast<uint4 *>(workgroup_scratch());
   if constexpr (Cached) {
@@ -215,6 +217,7 @@ __device__ __noinline__ void large_panel(const H *w, const uint32_t *x, float *o
 template <int Width, bool Raw = false, bool Cached = false>
 __device__ __forceinline__ void short_projection(const H *w, const uint32_t *x, float *out, int n, int m,
                                                  int rows, const float *factors = nullptr) {
+  verifier_rows(rows);
   int shift = panel_shift(n, m);
   if (shift == 6)
     panel_short<Width, 4, Raw, 64, Cached>(w, x, out, n, m, rows, factors);
@@ -234,6 +237,7 @@ __device__ int control_splits(int rows) {
   return rows < 16 ? shortControlSplits : rows >= 64 ? wideControlSplits : controlSplits;
 }
 template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
+  verifier_rows(n);
   constexpr int K = 8192, M = 256, C = 16, S = shortControlSplits, span = K / S / 8;
   int lid = threadIdx.x, waveIn = lid / 64, channel = lane() % C, part = lid / C;
   auto tile = reinterpret_cast<uint4(*)[span]>(workgroup_scratch());
@@ -275,6 +279,7 @@ template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
   }
 }
 __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
+  verifier_rows(n);
   if (n >= 64)
     panel_gemm<64, wideControlSplits>(w, r->panelInput, r->a, 8192, 256, n);
   else if (n >= 16)
@@ -290,6 +295,7 @@ __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
 template <int Width>
 __device__ __noinline__ void verifier_projection(const H *w, const uint32_t *x, float *out, int n, int m,
                                                  int rows) {
+  verifier_rows(rows);
   constexpr int Columns = 32, Depth = 512, Burst = 2, span = Depth / 8;
   int lid = threadIdx.x, ch = lid % Columns, part = lid / Columns;
   auto tile = reinterpret_cast<uint4(*)[span]>(workgroup_scratch());
@@ -341,6 +347,7 @@ __device__ __noinline__ void verifier_projection(const H *w, const uint32_t *x, 
 // at every layer with that shape.
 template <int n, int m>
 __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *out, int rows) {
+  verifier_rows(rows);
   if (rows <= 8 && n >= 512 && n <= 2048 && m >= 2048) {
     if (rows == 1)
       panel_short<1, 4, false, 64>(w, x, out, n, m, rows);
@@ -376,6 +383,7 @@ __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *
 }
 template <int K, int M>
 __device__ void small_projection(const H *w, const uint32_t *x, float *out, int rows) {
+  verifier_rows(rows);
   for (int work = wave(); work < rows * M; work += waves()) {
     int t = work / M, j = work % M;
     const uint4 *a = reinterpret_cast<const uint4 *>(row(x, t)),

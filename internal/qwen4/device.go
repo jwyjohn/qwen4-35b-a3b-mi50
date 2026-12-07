@@ -28,6 +28,7 @@ type GPU struct {
 	fp16Panel                         *kfd.Kernel
 	forward, blit, geometry           *kfd.Kernel
 	contextKV, propose                *kfd.Kernel
+	verify                            [9]*kfd.Kernel
 	shape                             [6]uint64
 	groups, targetGroups, draftGroups uint32
 }
@@ -67,7 +68,26 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	g.q, err = d.NewQueueWithScratch(max(g.forward.PrivateSize, g.geometry.PrivateSize, g.blit.PrivateSize, g.contextKV.PrivateSize, g.propose.PrivateSize))
+	scratch := max(g.forward.PrivateSize, g.geometry.PrivateSize, g.blit.PrivateSize, g.contextKV.PrivateSize, g.propose.PrivateSize)
+	for _, variant := range []struct {
+		width int
+		code  []byte
+	}{{2, kernels.Qwen4Verify2}, {4, kernels.Qwen4Verify4}, {8, kernels.Qwen4Verify8}} {
+		width, code := variant.width, variant.code
+		program, err := d.LoadCodeObject(code)
+		if err != nil {
+			return nil, fmt.Errorf("load %d-row verifier: %w", width, err)
+		}
+		kernel, err := program.KernelWithScratch("qwen4_forward")
+		if err != nil {
+			return nil, fmt.Errorf("load %d-row entry: %w", width, err)
+		}
+		g.verify[width] = kernel
+		// Every target entry uses the same barrier page and resident grid.
+		g.targetGroups = min(g.targetGroups, residentGroups(kernel))
+		scratch = max(scratch, kernel.PrivateSize)
+	}
+	g.q, err = d.NewQueueWithScratch(scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +494,11 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
 		arg.Verify = e.verifyLog
 	}
 	begin := time.Now()
-	if err = dispatch(e.GPU, e.forward, e.targetGroups, &arg); err != nil {
+	kernel := e.forward
+	if logits == n && n < len(e.verify) && e.verify[n] != nil {
+		kernel = e.verify[n]
+	}
+	if err = dispatch(e.GPU, kernel, e.targetGroups, &arg); err != nil {
 		return err
 	}
 	if e.trace != nil && (e.Position < e.tile*2 || n <= 8 || e.Position%8192 == 0) {

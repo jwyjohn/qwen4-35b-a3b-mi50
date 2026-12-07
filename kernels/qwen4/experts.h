@@ -142,6 +142,7 @@ __device__ void run_expert_panel(const H *w, Row *r, int expert, const int *item
 }
 template <bool Down, bool High = false, bool Cached = false>
 __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan) {
+  verifier_rows(n);
   constexpr int N = Down ? D : 1024, panels = N / (High ? 16 : 64);
   const H *weights = l.w[Down ? DOWN : GATEUP];
   if constexpr (Cached) {

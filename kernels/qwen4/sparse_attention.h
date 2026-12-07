@@ -12,6 +12,7 @@ __device__ uint32_t unpack_i8_pair(uint32_t biased, uint32_t perm) {
 // trained G64 scale after each partial dot. This keeps FP16 queries and reads
 // each INT8 value once. Neighboring queries can select different key sets.
 template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cache) {
+  verifier_rows(run.count);
   auto sm = workgroup_scratch();
   auto val = reinterpret_cast<uint32_t (*)[256]>(sm);
   auto query = reinterpret_cast<uint32_t (*)[128]>(sm + 4096);

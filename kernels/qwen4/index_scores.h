@@ -1,63 +1,84 @@
 #pragma once
 #include "panels.h"
 namespace q4 {
-// A workgroup computes 16 queries against 64 compressed blocks. Four query
-// heads share the same keys. Retain all 16 products per lane in registers.
+// Four query heads share the same compressed keys. Each lane accumulates
+// a rectangle of scores in registers before applying the per-head ReLU.
+template <int Queries, int Keys, int Depth>
 __device__ void tiled_index_scores(Run &run, const H *keys, int groups) {
-  auto kTile = reinterpret_cast<uint32_t (*)[64]>(workgroup_scratch());
-  auto qTile = reinterpret_cast<uint32_t (*)[64]>(workgroup_scratch() + 16 * 64);
-  int lid = threadIdx.x, qr = lid / 16, col = (lid % 16) * 4, blocks = (groups + 63) / 64;
-  for (int tile = blockIdx.x; tile < blocks * ((run.count + 15) / 16); tile += gridDim.x) {
-    int t0 = tile / blocks * 16, g0 = tile % blocks * 64;
-    if (g0 >= (run.start + min(t0 + 16, run.count)) / 4)
+  constexpr int qr = Queries / 16, kc = Keys / 16;
+  static_assert((Depth / 2) * (4 * Queries + Keys) * sizeof(uint32_t) <= 32768);
+  auto kt = reinterpret_cast<uint32_t (*)[Keys]>(workgroup_scratch());
+  auto qt = reinterpret_cast<uint32_t (*)[Queries * 4]>(workgroup_scratch() + (Depth / 2) * Keys);
+  int lid = threadIdx.x, col = lid % 16 * kc, r0 = lid / 16 * qr, blocks = (groups + Keys - 1) / Keys;
+  for (int tile = blockIdx.x; tile < blocks * ((run.count + Queries - 1) / Queries); tile += gridDim.x) {
+    int t0 = tile / blocks * Queries, g0 = tile % blocks * Keys;
+    if (g0 >= (run.start + min(t0 + Queries, run.count)) / 4)
       continue;
-    float acc[4][4] = {};
-    for (int k0 = 0; k0 < 128; k0 += 32) {
-      int b = lid / 4, k = (lid % 4) * 4;
-      uint4 kv = g0 + b < groups ? reinterpret_cast<const uint4 *>(keys + size_t(g0 + b) * 128 + k0)[lid % 4]
-                                 : make_uint4(0, 0, 0, 0);
-      kTile[k][b] = kv.x;
-      kTile[k + 1][b] = kv.y;
-      kTile[k + 2][b] = kv.z;
-      kTile[k + 3][b] = kv.w;
-      int t = t0 + b / 4, h = b % 4;
-      uint4 q =
-          t < run.count ? read_activation8(run.r[t].idx + h * 128 + k0 + k * 2) : make_uint4(0, 0, 0, 0);
-      qTile[k][b] = q.x;
-      qTile[k + 1][b] = q.y;
-      qTile[k + 2][b] = q.z;
-      qTile[k + 3][b] = q.w;
+    float acc[qr][4][kc] = {};
+    for (int k0 = 0; k0 < 128; k0 += Depth) {
+#pragma unroll
+      for (int i = lid; i < (Depth / 8) * Keys; i += 256) {
+        int b = i / (Depth / 8), k = (i % (Depth / 8)) * 4;
+        uint4 v = g0 + b < groups
+                      ? reinterpret_cast<const uint4 *>(keys + size_t(g0 + b) * 128 + k0)[i % (Depth / 8)]
+                      : make_uint4(0, 0, 0, 0);
+        kt[k][b] = v.x;
+        kt[k + 1][b] = v.y;
+        kt[k + 2][b] = v.z;
+        kt[k + 3][b] = v.w;
+      }
+#pragma unroll
+      for (int i = lid; i < Queries * 4 * (Depth / 8); i += 256) {
+        int b = i / (Depth / 8), h = b % 4, t = t0 + b / 4, k = (i % (Depth / 8)) * 4;
+        uint4 v =
+            t < run.count ? read_activation8(run.r[t].idx + h * 128 + k0 + k * 2) : make_uint4(0, 0, 0, 0);
+        qt[k][b] = v.x;
+        qt[k + 1][b] = v.y;
+        qt[k + 2][b] = v.z;
+        qt[k + 3][b] = v.w;
+      }
       __syncthreads();
 #pragma unroll 4
-      for (int j = 0; j < 16; j++) {
-        uint4 key = *reinterpret_cast<const uint4 *>(&kTile[j][col]);
+      for (int k = 0; k < Depth / 2; k++) {
+        uint4 keys[kc / 4];
 #pragma unroll
-        for (int h = 0; h < 4; h++) {
-          auto q = qTile[j][qr * 4 + h];
-          acc[h][0] = dot2(q, key.x, acc[h][0]);
-          acc[h][1] = dot2(q, key.y, acc[h][1]);
-          acc[h][2] = dot2(q, key.z, acc[h][2]);
-          acc[h][3] = dot2(q, key.w, acc[h][3]);
+        for (int j = 0; j < kc / 4; j++)
+          keys[j] = *reinterpret_cast<uint4 *>(&kt[k][col + 4 * j]);
+#pragma unroll
+        for (int r = 0; r < qr; r++) {
+          uint4 qs = *reinterpret_cast<uint4 *>(&qt[k][(r0 + r) * 4]);
+          uint32_t q[4] = {qs.x, qs.y, qs.z, qs.w};
+#pragma unroll
+          for (int h = 0; h < 4; h++)
+#pragma unroll
+            for (int j = 0; j < kc / 4; j++) {
+              acc[r][h][j * 4] = dot2(q[h], keys[j].x, acc[r][h][j * 4]);
+              acc[r][h][j * 4 + 1] = dot2(q[h], keys[j].y, acc[r][h][j * 4 + 1]);
+              acc[r][h][j * 4 + 2] = dot2(q[h], keys[j].z, acc[r][h][j * 4 + 2]);
+              acc[r][h][j * 4 + 3] = dot2(q[h], keys[j].w, acc[r][h][j * 4 + 3]);
+            }
         }
       }
       __syncthreads();
     }
-    int t = t0 + qr;
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      int g = g0 + col + j;
-      if (t < run.count && g < (run.start + t + 1) / 4) {
-        float score = 0;
+    for (int r = 0; r < qr; r++)
 #pragma unroll
-        for (int h = 0; h < 4; h++)
-          score += fmaxf(0, acc[h][j]);
-        run.scores[size_t(t) * run.scoreStride + g] = score;
+      for (int j = 0; j < kc; j++) {
+        int t = t0 + r0 + r, g = g0 + col + j;
+        if (t < run.count && g < (run.start + t + 1) / 4) {
+          float d = 0;
+#pragma unroll
+          for (int h = 0; h < 4; h++)
+            d += fmaxf(0, acc[r][h][j]);
+          run.scores[size_t(t) * run.scoreStride + g] = d;
+        }
       }
-    }
   }
 }
 // Four lanes read the complete FP16 key. The verifier rows share that read.
 __device__ void short_index_scores(Run &run, const H *keys, int groups) {
+  verifier_rows(run.count);
   auto queries = reinterpret_cast<uint4(*)[4][16]>(workgroup_scratch());
   for (int i = threadIdx.x; i < run.count * 4 * 16; i += 256) {
     int t = i / 64, h = i / 16 % 4, k = i % 16;

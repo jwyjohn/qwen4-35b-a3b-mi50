@@ -1,37 +1,45 @@
 #pragma once
 #include "experts.h"
 namespace q4 {
-// Each block expands four G32 weight groups once for 16 or 32 routed pairs.
-template <bool Down, int RowsPerGroup> __device__ void wide_w4(const H *weights, Row *rows, const int *plan) {
+// Each workgroup expands four G32 groups. Use a 64-route by 128-channel
+// matrix in the largest prefill tile. Shorter tiles keep 64 channels.
+template <bool Down, int Rows, int Cols = 64>
+__device__ __forceinline__ void wide_w4(const H *weights, Row *rows, const int *plan) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024, Tiles = N / 64;
-  const auto *records = reinterpret_cast<const ExpertGroupT<RowsPerGroup> *>(plan + 1);
+  constexpr int nr = Cols / 16, mr = Rows / 16;
+  static_assert((4 * 8 * (Cols + Rows) + 4 * Cols) * sizeof(uint32_t) <= 32768);
   auto data = workgroup_scratch();
-  auto w = reinterpret_cast<uint32_t (*)[8][64]>(data);
-  auto x = reinterpret_cast<uint32_t (*)[8][RowsPerGroup]>(data + 4 * 8 * 64);
-  auto scale = reinterpret_cast<float (*)[64]>(data + 4 * 8 * (64 + RowsPerGroup));
-  int lid = threadIdx.x, t = lid / 16, col = lid % 16 * 4;
-  for (int job = blockIdx.x; job < *plan * Tiles; job += gridDim.x) {
-    const auto &g = records[job / Tiles];
-    int panel = job % Tiles;
-    const uint8_t *base =
-        reinterpret_cast<const uint8_t *>(weights) + (size_t(g.expert * Tiles + panel) * (K / 32)) * 1152;
-    float accum[RowsPerGroup / 16][4] = {};
+  auto w = reinterpret_cast<uint32_t (*)[8][Cols]>(data);
+  auto x = reinterpret_cast<uint32_t (*)[8][Rows]>(data + 4 * 8 * Cols);
+  auto scale = reinterpret_cast<float (*)[Cols]>(data + 4 * 8 * (Cols + Rows));
+  int lid = threadIdx.x, t = lid / 16, col = (lid % 16) * nr;
+  const auto *records = reinterpret_cast<const ExpertGroupT<Rows> *>(plan + 1);
+  constexpr int Panels = N / Cols;
+  for (int task = blockIdx.x; task < *plan * Panels; task += gridDim.x) {
+    const auto &g = records[task / Panels];
+    int panel = task % Panels;
+    const uint8_t *base = reinterpret_cast<const uint8_t *>(weights) +
+                          size_t(g.expert * Tiles + panel * (Cols / 64)) * (K / 32) * 1152;
+    float accum[mr][nr] = {};
     for (int block = 0; block < K / 32; block += 4) {
-      int group = lid / 64, channel = lid % 64;
-      const uint8_t *src = base + (block + group) * 1152;
-      uint4 packed = reinterpret_cast<const uint4 *>(src + 128)[channel];
-      scale[group][channel] = __half2float(reinterpret_cast<const H *>(src)[channel]);
-      uint32_t words[] = {packed.x, packed.y, packed.z, packed.w};
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        w[group][2 * j][channel] = (words[j] << 4) & 0xf0f0f0f0u;
-        w[group][2 * j + 1][channel] = words[j] & 0xf0f0f0f0u;
+      for (int pp = 0; pp < Cols / 64; pp++) {
+        int group = lid / 64, ch = lid % 64, lc = pp * 64 + ch;
+        const uint8_t *src = base + (pp * (K / 32) + block + group) * 1152;
+        uint4 pack = reinterpret_cast<const uint4 *>(src + 128)[ch];
+        scale[group][lc] = __half2float(reinterpret_cast<const H *>(src)[ch]);
+        uint32_t words[] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          w[group][2 * j][lc] = (words[j] << 4) & 0xf0f0f0f0u;
+          w[group][2 * j + 1][lc] = words[j] & 0xf0f0f0f0u;
+        }
       }
-      if (lid < RowsPerGroup * 4) {
-        int r = lid % RowsPerGroup, h = lid / RowsPerGroup, slot = g.pairs[min(r, g.used - 1)];
+      if (lid < Rows * 4) {
+        int r = lid % Rows, h = lid / Rows, slot = g.pairs[min(r, g.used - 1)];
         const int8_t *ap = Down ? rows[slot / 8].qm + (slot % 8) * K : rows[slot / 8].qx;
-        auto v = reinterpret_cast<const uint4 *>(ap + 32 * (block + h));
-        uint4 a = v[0], b = v[1];
+        auto src = reinterpret_cast<const uint4 *>(ap + 32 * (block + h));
+        uint4 a = src[0], b = src[1];
         uint32_t values[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
         for (int j = 0; j < 8; j++)
@@ -40,40 +48,47 @@ template <bool Down, int RowsPerGroup> __device__ void wide_w4(const H *weights,
       __syncthreads();
 #pragma unroll
       for (int h = 0; h < 4; h++) {
-        int d[RowsPerGroup / 16][4] = {};
+        int partial[mr][nr] = {};
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-          uint4 v = *reinterpret_cast<uint4 *>(&w[h][j][col]);
+          uint32_t activations[mr];
 #pragma unroll
-          for (int r = 0; r < RowsPerGroup / 16; r++) {
-            uint32_t a = x[h][j][t + r * 16];
-            asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(d[r][0]) : "v"(a), "v"(v.x));
-            asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(d[r][1]) : "v"(a), "v"(v.y));
-            asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(d[r][2]) : "v"(a), "v"(v.z));
-            asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(d[r][3]) : "v"(a), "v"(v.w));
+          for (int r = 0; r < mr; r++)
+            activations[r] = x[h][j][t + r * 16];
+#pragma unroll
+          for (int off = 0; off < nr; off += 4) {
+            uint4 v = *reinterpret_cast<const uint4 *>(&w[h][j][col + off]);
+#pragma unroll
+            for (int r = 0; r < mr; r++) {
+              int *dst = partial[r] + off;
+              auto a = activations[r];
+              dst[0] = __builtin_amdgcn_sdot4(a, v.x, dst[0], false);
+              dst[1] = __builtin_amdgcn_sdot4(a, v.y, dst[1], false);
+              dst[2] = __builtin_amdgcn_sdot4(a, v.z, dst[2], false);
+              dst[3] = __builtin_amdgcn_sdot4(a, v.w, dst[3], false);
+            }
           }
         }
-        float4 f = *reinterpret_cast<float4 *>(&scale[h][col]);
 #pragma unroll
-        for (int r = 0; r < RowsPerGroup / 16; r++) {
-          accum[r][0] = fmaf(f.x, float(d[r][0]), accum[r][0]);
-          accum[r][1] = fmaf(f.y, float(d[r][1]), accum[r][1]);
-          accum[r][2] = fmaf(f.z, float(d[r][2]), accum[r][2]);
-          accum[r][3] = fmaf(f.w, float(d[r][3]), accum[r][3]);
-        }
+        for (int r = 0; r < mr; r++)
+#pragma unroll
+          for (int c = 0; c < nr; c++)
+            accum[r][c] = fmaf(float(partial[r][c]), scale[h][col + c], accum[r][c]);
       }
       __syncthreads();
     }
-    for (int i = 0; i < RowsPerGroup / 16; i++)
-      if (t + i * 16 < g.used) {
-        int pair = g.pairs[t + i * 16];
-        int slot = pair % 8;
-        Row &r = rows[pair / 8];
-        float factor = (Down ? r.midScale[slot] : r.xScale) / 16.f;
-        float *dst = (Down ? r.expert : r.gu) + slot * N + 64 * panel + col;
-        *reinterpret_cast<float4 *>(dst) =
-            make_float4(fp16(accum[i][0] * factor), fp16(accum[i][1] * factor), fp16(accum[i][2] * factor),
-                        fp16(accum[i][3] * factor));
+#pragma unroll
+    for (int r = 0; r < mr; r++)
+      if (t + r * 16 < g.used) {
+        int pair = g.pairs[t + r * 16], slot = pair % 8;
+        Row &dst = rows[pair / 8];
+        auto *out = (Down ? dst.expert : dst.gu) + slot * N + panel * Cols + col;
+        float sc = (Down ? dst.midScale[slot] : dst.xScale) / 16.f;
+#pragma unroll
+        for (int c = 0; c < nr; c += 4)
+          reinterpret_cast<float4 *>(out)[c / 4] =
+              make_float4(fp16(accum[r][c] * sc), fp16(accum[r][c + 1] * sc), fp16(accum[r][c + 2] * sc),
+                          fp16(accum[r][c + 3] * sc));
       }
   }
 }

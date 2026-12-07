@@ -7,6 +7,12 @@ using H = __half;
 constexpr int D = 2048;
 constexpr int Vocab = 248320;
 constexpr int NW = 4; // four wave64s per workgroup
+// Fixed-width verifier code objects use the same target source and ABI.
+__device__ __forceinline__ void verifier_rows(int rows) {
+#ifdef QWEN4_VERIFY_ROWS
+  __builtin_assume(rows == QWEN4_VERIFY_ROWS);
+#endif
+}
 enum Field {
 #define W(sym, name) sym,
 #include "layer.def"
@@ -160,6 +166,7 @@ __device__ float dot2(uint32_t w, uint32_t x, float a) {
 }
 __device__ void norm(float *x, float *out, const H *w, int d, int groups, int rows, bool bias = true,
                      uint32_t *packed = nullptr) {
+  verifier_rows(rows);
   for (int i = wave(); i < rows * groups; i += waves()) {
     int g = i % groups;
     float *src = row(x, i / groups) + g * d, *dst = row(out, i / groups) + g * d;

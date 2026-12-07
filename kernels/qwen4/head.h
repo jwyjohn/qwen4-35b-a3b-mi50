@@ -6,6 +6,7 @@ namespace q4 {
 template <int Width, bool Greedy>
 __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f,
                           uint32_t &e) {
+  verifier_rows(rows);
   constexpr int cols = 4;
   const uint4 *x[Width];
   auto cached = reinterpret_cast<uint4(*)[D / 8]>(workgroup_scratch());
@@ -109,12 +110,14 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
 template <int Width>
 __device__ void head_dispatch(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f,
                               uint32_t &e) {
+  verifier_rows(n);
   if (winners)
     head_rows<Width, true>(w, r, n, logits, winners, f, e);
   else
     head_rows<Width, false>(w, r, n, logits, nullptr, f, e);
 }
 __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f, uint32_t &e) {
+  verifier_rows(n);
   if (n == 1)
     head_dispatch<1>(w, r, n, logits, winners, f, e);
   else if (n <= 4)

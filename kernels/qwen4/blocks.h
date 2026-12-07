@@ -46,6 +46,7 @@ __device__ void norm_control(Row *rows, const H *weights, int count) {
   }
 }
 __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e) {
+  verifier_rows(n);
   if (n < 16)
     norm_control(r, l.w[base], n);
   else
@@ -90,6 +91,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
   sync(f, e);
 }
 __device__ void inject(Row *r, int n, uint32_t *f, uint32_t &e) {
+  verifier_rows(n);
   for (int i = tid(); i < n * 4 * D; i += nt()) {
     Row &a = r[i / (4 * D)];
     int j = i % (4 * D);
@@ -98,6 +100,7 @@ __device__ void inject(Row *r, int n, uint32_t *f, uint32_t &e) {
   sync(f, e);
 }
 __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
+  verifier_rows(run.count);
   Row *r = run.r;
   int n = run.count;
   auto f = run.barrier;
@@ -143,6 +146,7 @@ __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
   sync(f, e);
 }
 __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
+  verifier_rows(run.count);
   Row *r = run.r;
   int n = run.count, *plan = run.selected;
   uint32_t *f = run.barrier;
@@ -204,7 +208,9 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
   bool wide = n >= 192;
   if (n >= 4) {
-    if (!high && n >= 1024)
+    if (!high && n >= 2048)
+      group_experts<64>(r, n, plan);
+    else if (!high && n >= 1024)
       group_experts<32>(r, n, plan);
     else if (wide)
       group_experts<16>(r, n, plan);
@@ -216,6 +222,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     run.ticks[440 + layer * 4] = __builtin_amdgcn_s_memrealtime();
   if (wide && high)
     wide_fp16<false>(l.w[GATEUP], r, plan);
+  else if (n >= 2048)
+    wide_w4<false, 64, 128>(l.w[GATEUP], r, plan);
   else if (n >= 1024)
     wide_w4<false, 32>(l.w[GATEUP], r, plan);
   else if (wide)
@@ -250,7 +258,9 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   if (wide && high) {
     pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
     wide_fp16<true>(l.w[DOWN], r, plan);
-  } else if (n >= 1024)
+  } else if (n >= 2048)
+    wide_w4<true, 64, 128>(l.w[DOWN], r, plan);
+  else if (n >= 1024)
     wide_w4<true, 32>(l.w[DOWN], r, plan);
   else if (wide)
     wide_w4<true, 16>(l.w[DOWN], r, plan);
@@ -277,6 +287,7 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   sync(f, e);
 }
 __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
+  verifier_rows(run.count);
   Row *r = run.r;
   int n = run.count;
   auto f = run.barrier;
@@ -323,15 +334,30 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     conv[((run.start + t) % 3) * 8192 + ch] = H(r[t].a[ch]);
   }
   for (int i = wave(); i < n * 32; i += waves()) {
-    float *p = r[i / 32].gu + (i % 32) * 128;
+    int t = i / 32, stream = i % 32, keyHead = stream % 16;
+    float *p = r[t].gu + stream * 128;
     float v = 0;
     for (int j = lane(); j < 128; j += 64)
       v = fmaf(p[j], p[j], v);
-    float s = rsqrtf(sum(v) + 1e-6f);
-    for (int j = lane(); j < 128; j += 64) {
-      p[j] *= s;
-      if (run.verify && i % 32 >= 16)
-        run.verify[i / 32].key[idx][(i % 32 - 16) * 128 + j] = p[j];
+    float scale = rsqrtf(sum(v) + 1e-6f);
+    if (packed_gdn_input(run)) {
+      auto &block = reinterpret_cast<GDNBlock *>(run.scores)[keyHead * n + t];
+      float *dst = stream < 16 ? block.q : block.k;
+      int valueHead = keyHead * 2 + stream / 16;
+      for (int j = lane(); j < 128; j += 64) {
+        dst[(j % 16) * 8 + j / 16] = p[j] * scale;
+        block.v[(stream / 16) * 128 + j] = r[t].gu[4096 + valueHead * 128 + j];
+      }
+      if (!lane()) {
+        block.alpha[stream / 16] = r[t].alpha[valueHead];
+        block.beta[stream / 16] = r[t].beta[valueHead];
+      }
+    } else {
+      for (int j = lane(); j < 128; j += 64) {
+        p[j] *= scale;
+        if (run.verify && stream >= 16)
+          run.verify[t].key[idx][keyHead * 128 + j] = p[j];
+      }
     }
   }
   sync(f, e);

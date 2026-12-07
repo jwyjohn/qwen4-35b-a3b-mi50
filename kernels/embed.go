@@ -16,6 +16,15 @@ var Blit []byte
 //go:embed qwen4/target.co
 var Qwen4 []byte
 
+//go:embed qwen4/verify2.co
+var Qwen4Verify2 []byte
+
+//go:embed qwen4/verify4.co
+var Qwen4Verify4 []byte
+
+//go:embed qwen4/verify8.co
+var Qwen4Verify8 []byte
+
 //go:embed qwen4/layer.def
 var Qwen4LayerFields string
 
