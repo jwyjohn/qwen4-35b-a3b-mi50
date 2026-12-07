@@ -235,6 +235,7 @@ func (g *GPU) copy(src, dst, size uint64) error {
 type promptSlot struct{ embedding, engram *kfd.Buffer }
 
 type Engine struct {
+	fp16DraftHead bool
 	// FusedPrefill keeps the dense GDN projections inside the target span.
 	FusedPrefill                            bool
 	chunkedGDN                              bool
@@ -336,7 +337,7 @@ func (e *Engine) loadWeights(dir string) error {
 	defer f.Close()
 	var keys []string
 	for k, t := range e.Model.Tensors {
-		if t.File == "tensors.bin" && t.Format != "i64" {
+		if t.File == "tensors.bin" && t.Format != "i64" && (k != "draft.lm_head.weight" || e.fp16DraftHead) {
 			keys = append(keys, k)
 		}
 	}
@@ -380,6 +381,9 @@ func (e *Engine) loadWeights(dir string) error {
 		return err
 	}
 	for key, t := range e.Model.Tensors {
+		if e.addr[key] == 0 {
+			continue
+		}
 		kind := e.repack
 		width := t.Shape[len(t.Shape)-1]
 		rowBytes := uint64(width / 32 * 18)
@@ -442,7 +446,17 @@ func (e *Engine) descriptor(words []uint64) (uint64, error) {
 	}
 	return b.VA, nil
 }
+
+// Options selects the draft vocabulary projection at model load time.
+type Options struct {
+	FP16DraftHead bool
+}
+
 func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
+	return NewWithOptions(dir, capacity, tile, cacheBytes, Options{})
+}
+
+func NewWithOptions(dir string, capacity, tile, cacheBytes int, options Options) (*Engine, error) {
 	if tile < 8 || tile > 7168 || capacity < tile || capacity > MaxContext {
 		return nil, fmt.Errorf("invalid tile or context capacity")
 	}
@@ -454,7 +468,7 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{GPU: g, Model: p, tile: tile, addr: make(map[string]uint64), History: StartHistory()}
+	e := &Engine{GPU: g, Model: p, fp16DraftHead: options.FP16DraftHead, tile: tile, addr: make(map[string]uint64), History: StartHistory()}
 	ok := false
 	defer func() {
 		if !ok {

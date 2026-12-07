@@ -142,15 +142,18 @@ __device__ __noinline__ void gdn_prefill_gates(const Layer &layer, Row *rows, in
 
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
-template <int Width, int Columns>
-__device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride) {
+template <int Width, int Columns, bool Listed = false>
+__device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
+                                            const int *selected = nullptr) {
   constexpr int Parts = 256 / Columns;
   const int groups = k / 32, tiles = m / Columns;
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
   auto partial = reinterpret_cast<float(*)[Width][Columns]>(workgroup_scratch());
   for (int job = blockIdx.x; job < ((n + Width - 1) / Width) * tiles; job += gridDim.x) {
     const int t0 = job / tiles * Width, c = job % tiles * Columns + ch;
-    const uint8_t *panel = w + size_t(c / 64) * groups * 1152;
+    // Listed vocabulary panels contain 512 consecutive rows. The output stays compact.
+    const int weightColumn = Listed ? 512 * selected[c / 512] + c % 512 : c;
+    const uint8_t *panel = w + size_t(weightColumn / 64) * groups * 1152;
     float acc[Width] = {};
     for (int g = part; g < groups; g += Parts) {
       const auto *p = panel + g * 1152;

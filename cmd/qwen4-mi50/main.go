@@ -36,6 +36,7 @@ func run() error {
 	capacity := flag.Int("context", qwen4.MaxContext, "total input and output capacity")
 	tile := flag.Int("tile", 0, "prefill tile size (default up to 7168 positions)")
 	fusedPrefill := flag.Bool("gdn-fused", false, "keep GDN input projections in the long prefill megakernel")
+	fp16DraftHead := flag.Bool("draft-fp16-head", false, "load the independent FP16 draft output head from the G32 pack")
 	chunkedGDN := flag.Bool("gdn-chunk32", false, "use 32-position GDN blocks in long prefill tiles")
 	limit := flag.Int("max-tokens", 64, "maximum generated tokens")
 	compare := flag.Int("compare-prefix", 0, "compare this many greedy output tokens with the serial target")
@@ -95,7 +96,7 @@ func run() error {
 	if block == 0 {
 		block = min(7168, *capacity)
 	}
-	e, err := qwen4.New(*dir, *capacity, block, *cache<<20)
+	e, err := qwen4.NewWithOptions(*dir, *capacity, block, *cache<<20, qwen4.Options{FP16DraftHead: *fp16DraftHead})
 	if err != nil {
 		return err
 	}

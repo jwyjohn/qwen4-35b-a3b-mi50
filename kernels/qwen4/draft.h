@@ -412,7 +412,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRu
   sync(a.flags, e);
   pack_input(a.r[1].x, a.r[1].panelInput, D, a.count - 1, a.flags, e);
   linear_panel<D, 256>(a.model->project, a.r[1].panelInput, a.r[1].lo, a.count - 1);
-  if (a.vocabPanels)
+  if (dense_w4(a.model->head)) {
+    Row *proposal = a.r + 1;
+    prepare_dense<D>(proposal, proposal->panelInput, a.count - 1, a.flags, e);
+    const auto *weights = dense_bytes(a.model->head);
+    if (a.vocabPanels)
+      dense_short<7, 32, true>(weights, proposal, a.logits, D, a.vocabPanels * draftPanelSize,
+                               a.count - 1, Vocab, a.ids + draftPanelOffset);
+    else
+      dense_short<7, 32>(weights, proposal, a.logits, D, Vocab, a.count - 1, Vocab);
+  } else if (a.vocabPanels)
     head_rows<7, false, true>(a.model->head, a.r + 1, a.count - 1, a.logits, nullptr, a.flags, e,
                               a.ids + draftPanelOffset, a.vocabPanels * draftPanelSize);
   else

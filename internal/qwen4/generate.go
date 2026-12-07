@@ -30,12 +30,12 @@ func (e *Engine) initDraft() error {
 		}
 	}
 	head := "lm_head.weight"
-	if e.Model.Version == 2 {
+	if e.fp16DraftHead && e.Model.Version == 2 {
 		head = "draft.lm_head.weight"
 	}
 	names = append(names, "draft.fc.weight", "draft.hidden_norm.weight", "draft.norm.weight", "draft.candidate_selector.hidden_projection.weight", "draft.candidate_selector.predecessor_codebook", "draft.candidate_selector.successor_codebook", head)
 	for _, name := range names {
-		v := e.addr[name]
+		v := e.matrixAddress(name)
 		if v == 0 {
 			return fmt.Errorf("missing draft tensor %s", name)
 		}
@@ -313,7 +313,8 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			Event                   string
 			Speculative             bool
 			PromptTokens, MaxTokens int
-		}{"begin", spec, len(req.Prompt), req.MaxTokens}); err != nil {
+			SharedDraftHead         bool `json:",omitempty"`
+		}{"begin", spec, len(req.Prompt), req.MaxTokens, e.Model.Version == 2 && !e.fp16DraftHead}); err != nil {
 			return nil, err
 		}
 	}

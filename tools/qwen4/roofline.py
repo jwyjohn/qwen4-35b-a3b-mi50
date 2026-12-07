@@ -94,13 +94,15 @@ class Geometry:
             work.hbm += 10 * (last // 4) * 128 * 2
         return work
 
-    def draft_block(self, pos, vocab_rows=None):
+    def draft_block(self, pos, vocab_rows=None, shared_head=False):
         n = 8
         rows = self.vocab if vocab_rows is None else vocab_rows
         if not 0 < rows <= self.vocab:
             raise ValueError("invalid draft vocabulary size")
-        head = self.draft_head // self.vocab * rows
-        work = Work(f16=n * self.draft + (n - 1) * (head + self.selector),
+        w4_head = self.head_w4 if shared_head else 0
+        head = (w4_head or self.draft_head) // self.vocab * rows
+        work = Work(f16=n * self.draft + (n - 1) * (self.selector + (0 if w4_head else head)),
+                    i8=(n - 1) * (head // 18 * 64) if w4_head else 0,
                     hbm=self.draft + head + self.selector)
         work.f16 += 5 * 16 * 128 * 4 * sum(min(2048, pos + t + 1) for t in range(n))
         work.hbm += 5 * min(2048, pos) * 512
@@ -110,7 +112,7 @@ class Geometry:
         return Work(f16=self.context * rows, hbm=self.context if rows else 0)
 
 
-def ideal_decode(geom, rates, prompt, outputs, speculative, draft_rows=None):
+def ideal_decode(geom, rates, prompt, outputs, speculative, draft_rows=None, shared_head=False):
     remaining = max(0, outputs - 1)
     position = prompt
     elapsed = 0.
@@ -119,7 +121,7 @@ def ideal_decode(geom, rates, prompt, outputs, speculative, draft_rows=None):
         # Give the verifier full admission and maximum expert sharing.
         step = {"Position": position, "Rows": n, "LogitRows": n, "Distinct": [8] * 40}
         if speculative and n > 1:
-            elapsed += geom.draft_block(position, draft_rows).seconds(rates)
+            elapsed += geom.draft_block(position, draft_rows, shared_head).seconds(rates)
         elapsed += geom.target(step).seconds(rates)
         remaining -= n
         if remaining and speculative:
@@ -160,7 +162,7 @@ def summarize(events, geom, rates):
             if event.get("FreshDraft", request["Speculative"] and event["VerifiedInputs"] > 1):
                 rows = event.get("DraftVocabRows", geom.vocab)
                 min_draft_rows = min(min_draft_rows, rows)
-                decode += geom.draft_block(event["Position"], rows).seconds(rates)
+                decode += geom.draft_block(event["Position"], rows, request.get("SharedDraftHead", False)).seconds(rates)
             last_round = event
         elif kind == "end":
             prompt = request["PromptTokens"]
@@ -176,7 +178,8 @@ def summarize(events, geom, rates):
                    "trace_decode_tps": (event["Output"] - 1) / decode if decode else None,
                    "optimistic_prefill_tps": prompt / whole,
                    "optimistic_decode_tps": ideal_decode(geom, rates, prompt, event["Output"],
-                                                         request["Speculative"], min_draft_rows)}
+                                                         request["Speculative"], min_draft_rows,
+                                                         request.get("SharedDraftHead", False))}
             request = None
     if request is not None:
         raise ValueError("incomplete reference request")
