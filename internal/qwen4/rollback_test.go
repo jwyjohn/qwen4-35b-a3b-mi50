@@ -52,6 +52,8 @@ func TestDeviceRollback(t *testing.T) {
 		for i := 0; i < (keys + deltas + alphas); i += 4 {
 			binary.LittleEndian.PutUint32(log.Bytes()[base+uint64(i):], math.Float32bits(1))
 		}
+		// Vary a key whose physical location changes under the lane layout.
+		binary.LittleEndian.PutUint32(log.Bytes()[base+19*4:], math.Float32bits(2))
 		for i := 0; i < convLog+8192*2; i += 2 {
 			binary.LittleEndian.PutUint16(log.Bytes()[base+keys+deltas+alphas+uint64(i):], uint16(0x4000+j))
 		}
@@ -65,6 +67,9 @@ func TestDeviceRollback(t *testing.T) {
 	}{desc.VA, saved.VA, log.VA, 8, 2}
 	if err = dispatch(g, g.rollback, g.groups*8, &args); err != nil {
 		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint16(live.Bytes()[2*((19%16)*8+19/16):]); got != 0x4500 {
+		t.Fatalf("GDN key 19 got %x want FP16 5", got)
 	}
 	if got := binary.LittleEndian.Uint16(live.Bytes()[state-2:]); got != 0x4200 {
 		t.Fatalf("GDN got %x want FP16 3", got)

@@ -148,7 +148,8 @@ extern "C" __global__ void qwen4_rollback(Cache *cache, const H *snapshot, const
                                           int count) {
   constexpr int stateSize = 30 * 32 * 128 * 128, convSize = 30 * 3 * 8192, pleSize = 9 * 8192;
   for (int i = tid(); i < stateSize; i += nt()) {
-    int k = i % 128, c = (i / 128) % 128, h = (i / (128 * 128)) % 32, l = i / (32 * 128 * 128);
+    int offset = i % 128, k = (offset % 8) * 16 + offset / 8;
+    int c = (i / 128) % 128, h = (i / (128 * 128)) % 32, l = i / (32 * 128 * 128);
     float x = __half2float(snapshot[i]);
     for (int t = 0; t < count; t++)
       x = fp16(fmaf(log[t].delta[l][h * 128 + c], log[t].key[l][h / 2 * 128 + k], x * log[t].alpha[l][h]));

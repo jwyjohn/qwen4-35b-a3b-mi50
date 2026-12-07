@@ -178,8 +178,10 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
       tiled_index_scores<32, 128, 64>(window, cache.index, groups);
     else if (window.count >= 16)
       tiled_index_scores<16, 64, 32>(window, cache.index, groups);
+    else if (window.count >= 4 && groups >= nt() / 2)
+      short_index_scores<2>(window, cache.index, groups);
     else
-      short_index_scores(window, cache.index, groups);
+      short_index_scores<1>(window, cache.index, groups);
     sync(f, epoch);
     if (run.ticks && !tid())
       run.ticks[400 + layer] = __builtin_amdgcn_s_memrealtime();

@@ -118,10 +118,13 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
   float st[cols][keys];
 #pragma unroll
   for (int c = 0; c < cols; c++) {
-    const H *src = state + (col + c) * 128;
+    // Each lane owns eight key positions. Store them together to read the
+    // state with one aligned vector transaction per lane and value column.
+    const auto *src = reinterpret_cast<const uint4 *>(state + (col + c) * 128);
+    uint4 packed = run.start ? src[sub] : make_uint4(0, 0, 0, 0);
 #pragma unroll
     for (int j = 0; j < keys; j++)
-      st[c][j] = run.start ? __half2float(src[sub + lanes * j]) : 0;
+      st[c][j] = __half2float(reinterpret_cast<const H *>(&packed)[j]);
   }
   for (int t = 0; t < run.count; t++) {
     Row &r = run.r[t];
@@ -175,10 +178,11 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
   }
 #pragma unroll
   for (int c = 0; c < cols; c++) {
-    H *dst = state + (col + c) * 128;
+    uint4 packed;
 #pragma unroll
     for (int j = 0; j < keys; j++)
-      dst[sub + lanes * j] = H(st[c][j]);
+      reinterpret_cast<H *>(&packed)[j] = H(st[c][j]);
+    reinterpret_cast<uint4 *>(state + (col + c) * 128)[sub] = packed;
   }
 }
 __device__ bool packed_gdn_input(const Run &run) {
@@ -187,23 +191,31 @@ __device__ bool packed_gdn_input(const Run &run) {
          size_t(min(run.count, 256)) * run.scoreStride * sizeof(float) >=
              size_t(run.count) * 16 * sizeof(GDNBlock);
 }
-// The long packed loop uses a separate register allocation. The fixed-width
-// verifier keeps its short state update inside the target forward.
+// Keep the two-column verifier loop small enough to share the target's
+// registers. Eight-row blocks also use the tail waves of each value head.
 #ifndef QWEN4_VERIFY_ROWS
 __attribute__((noinline))
 #endif
 __device__ void gdn_recurrent(Run &run, H *state, int idx) {
   verifier_rows(run.count);
-  if (packed_gdn_input(run)) {
+  bool packed = packed_gdn_input(run);
+  if (packed || (run.count == 8 && waves() == 480)) {
     // Fifteen waves cover one value head. Two waves compute three columns
     // per subgroup. The other thirteen compute two.
     int w = wave(), h = w / 15, worker = w % 15;
     int first = worker * 32 / 15, columns = (worker + 1) * 32 / 15 - first;
     int col = h * 128 + first * 4 + (lane() / 16) * columns;
-    if (columns == 2)
-      gdn_columns<2, true>(run, state, idx, col, h);
-    else
-      gdn_columns<3, true>(run, state, idx, col, h);
+    if (packed) {
+      if (columns == 2)
+        gdn_columns<2, true>(run, state, idx, col, h);
+      else
+        gdn_columns<3, true>(run, state, idx, col, h);
+    } else {
+      if (columns == 2)
+        gdn_columns<2, false>(run, state, idx, col, h);
+      else
+        gdn_columns<3, false>(run, state, idx, col, h);
+    }
   } else {
     for (int base = wave() * 8; base < 4096; base += waves() * 8) {
       int col = base + (lane() / 16) * 2;

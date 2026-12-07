@@ -78,7 +78,7 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
   }
 }
 // Four lanes read the complete FP16 key. The verifier rows share that read.
-__device__ void short_index_scores(Run &run, const H *keys, int groups) {
+template <int Batch> __device__ __noinline__ void short_index_scores(Run &run, const H *keys, int groups) {
   verifier_rows(run.count);
   auto queries = reinterpret_cast<uint4(*)[4][16]>(workgroup_scratch());
   for (int i = threadIdx.x; i < run.count * 4 * 16; i += 256) {
@@ -86,27 +86,44 @@ __device__ void short_index_scores(Run &run, const H *keys, int groups) {
     queries[t][h][k] = read_activation8(run.r[t].idx + h * 128 + k * 8);
   }
   __syncthreads();
-  int shard = lane() % 4;
-  for (int g = tid() / 4; g < groups; g += nt() / 4) {
-    const uint4 *p = reinterpret_cast<const uint4 *>(keys + size_t(g) * 128);
-    uint4 key[4];
+  int shard = lane() % 4, stride = nt() / 4;
+  // Interleave independent compressed keys. All verifier rows share the reads.
+  for (int base = tid() / 4; base < groups; base += stride * Batch) {
+    uint4 key[Batch][4];
 #pragma unroll
-    for (int j = 0; j < 4; j++)
-      key[j] = p[j * 4 + shard];
+    for (int b = 0; b < Batch; b++) {
+      int g = min(base + b * stride, groups - 1);
+      const auto *p = reinterpret_cast<const uint4 *>(keys + size_t(g) * 128);
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        key[b][j] = p[j * 4 + shard];
+    }
     for (int t = 0; t < run.count; t++) {
-      float value = 0;
+      float score[Batch] = {};
 #pragma unroll
       for (int h = 0; h < 4; h++) {
-        float acc = 0;
+        float acc[Batch] = {};
 #pragma unroll
-        for (int j = 0; j < 4; j++)
-          acc = packed_dot8(key[j], queries[t][h][4 * j + shard], acc);
-        acc += __shfl_down(acc, 2);
-        acc += __shfl_down(acc, 1);
-        value += fmaxf(0, acc);
+        for (int j = 0; j < 4; j++) {
+          uint4 q = queries[t][h][4 * j + shard];
+#pragma unroll
+          for (int b = 0; b < Batch; b++)
+            acc[b] = packed_dot8(key[b][j], q, acc[b]);
+        }
+#pragma unroll
+        for (int b = 0; b < Batch; b++) {
+          acc[b] += __shfl_down(acc[b], 2);
+          acc[b] += __shfl_down(acc[b], 1);
+          score[b] += fmaxf(0, acc[b]);
+        }
       }
-      if (!shard && g < (run.start + t + 1) / 4)
-        run.scores[size_t(t) * run.scoreStride + g] = value;
+      if (!shard)
+#pragma unroll
+        for (int b = 0; b < Batch; b++) {
+          int g = base + b * stride;
+          if (g < (run.start + t + 1) / 4)
+            run.scores[size_t(t) * run.scoreStride + g] = score[b];
+        }
     }
   }
 }
