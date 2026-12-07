@@ -43,6 +43,43 @@ template <int Width = 4> __device__ void group_experts(Row *r, int n, int *plan)
       g.pairs[j] = order[cursors[lid] - counts[lid] + off + j];
   }
 }
+// A short verifier routes up to 64 (row,slot) pairs. Each bit identifies one pair.
+__device__ void group_verifier(Row *r, int rows, int *plan) {
+  auto membership = workgroup_scratch();
+  auto waveTotals = membership + 512;
+  int id = threadIdx.x;
+  membership[id] = membership[256 + id] = 0;
+  __syncthreads();
+  if (id < rows * 8)
+    atomicOr(membership + (id / 32) * 256 + r[id / 8].ids[id % 8], 1u << (id % 32));
+  __syncthreads();
+  uint64_t mask = uint64_t(membership[id]) | (uint64_t(membership[256 + id]) << 32);
+  unsigned count = __popcll(mask), groups = (count + 3) / 4, inclusive = groups;
+#pragma unroll
+  for (int k = 1; k < 64; k *= 2) {
+    auto x = __shfl_up(inclusive, k);
+    if (lane() >= k)
+      inclusive += x;
+  }
+  if (lane() == 63)
+    waveTotals[id / 64] = inclusive;
+  __syncthreads();
+  for (int w = 0; w < id / 64; w++)
+    inclusive += waveTotals[w];
+  if (id == 255)
+    *plan = inclusive;
+  auto record = reinterpret_cast<ExpertGroup *>(plan + 1) + inclusive - groups;
+  for (unsigned start = 0; start < count; start += 4) {
+    record->expert = id;
+    record->used = min(4u, count - start);
+    for (int i = 0; i < record->used; i++) {
+      record->pairs[i] = __builtin_ctzll(mask);
+      mask &= mask - 1;
+    }
+    ++record;
+  }
+  __syncthreads();
+}
 // Each wave consumes a weight panel for all tokens assigned to this expert.
 template <bool Down, int Width, bool Cached>
 __device__ void expert_fp16(const H *w, Row *r, int expert, const int (&pairs)[Width], int used, int panel) {

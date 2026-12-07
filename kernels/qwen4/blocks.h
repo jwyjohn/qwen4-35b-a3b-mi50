@@ -38,8 +38,7 @@ __device__ void norm_control(Row *rows, const H *weights, int count) {
       v.y = fp16(v.y * scale * (1.f + __half2float(wt[1])));
       v.z = fp16(v.z * scale * (1.f + __half2float(wt[2])));
       v.w = fp16(v.w * scale * (1.f + __half2float(wt[3])));
-      reinterpret_cast<float4 *>(r.norm + base)[at] = v;
-      reinterpret_cast<uint2 *>(r.panelInput + base / 2)[at] =
+      reinterpret_cast<uint2 *>(r.controlNorm + base)[at] =
           make_uint2(halfPair(v.x, v.y), halfPair(v.z, v.w));
     }
     __syncthreads();
@@ -82,7 +81,7 @@ template <int Width> __device__ __noinline__ void verifier_control_up(const H *w
       float a = 0, b = 0;
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        auto norm = *reinterpret_cast<const float2 *>(rows[t].norm + i * D + f);
+        auto norm = __half22float2(*reinterpret_cast<const __half2 *>(rows[t].controlNorm + i * D + f));
         a = fmaf(norm.x, gate[i][t][k], a);
         b = fmaf(norm.y, gate[i][t][k + 1], b);
       }
@@ -98,11 +97,12 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
   if (n < 16)
     norm_control(r, l.w[base], n);
   else
-    norm(r->res, r->norm, l.w[base], D, 4, n, true, r->panelInput);
+    norm(r->res, nullptr, l.w[base], D, 4, n, true, reinterpret_cast<uint32_t *>(r->controlNorm));
   sync(f, e);
   control_down(l.w[base + 1], r, n);
   if (inject)
-    small_projection<4 * D, 4>(l.w[base + 3], r->panelInput, r->inject, n);
+    small_projection<4 * D, 4>(l.w[base + 3], reinterpret_cast<const uint32_t *>(r->controlNorm), r->inject,
+                               n);
   sync(f, e);
   for (int i = tid(); i < n * 128; i += nt()) {
     Row &v = r[i / 128];
@@ -142,8 +142,9 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
 #pragma unroll
     for (int stream = 0; stream < 4; stream++) {
       int j = stream * D + k;
-      x += a.norm[j] * sig(a.mix[j]);
-      y += a.norm[j + 1] * sig(a.mix[j + 1]);
+      auto v = __half22float2(*reinterpret_cast<const __half2 *>(a.controlNorm + j));
+      x += v.x * sig(a.mix[j]);
+      y += v.y * sig(a.mix[j + 1]);
     }
     a.x[k] = fp16(x * .25f);
     a.x[k + 1] = fp16(y * .25f);
@@ -310,45 +311,50 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     for (int t = wave(); t < n; t += waves())
       quant(r[t].x, r[t].qx, &r[t].xScale, D);
   sync(f, e);
-  for (int t = wave(); t < n; t += waves()) {
-    Row &a = r[t];
-    if (n <= 8) {
-      select_verifier_experts(a);
-      continue;
+  if (n <= 8) {
+    if (blockIdx.x == 0) {
+      for (int t = threadIdx.x / 64; t < n; t += 4)
+        select_verifier_experts(r[t]);
+      __syncthreads();
+      if (n >= 4)
+        group_verifier(r, n, plan);
     }
-    float z = 0, m = 0;
-    float values[4];
-    for (int j = 0; j < 4; j++)
-      values[j] = a.route[lane() + 64 * j];
-    for (int k = 0; k < 8; k++) {
-      float top = -INFINITY;
+  } else
+    for (int t = wave(); t < n; t += waves()) {
+      Row &a = r[t];
+      float z = 0, m = 0;
+      float values[4];
       for (int j = 0; j < 4; j++)
-        top = fmaxf(top, values[j]);
-      top = maxval(top);
-      int id = 256;
-      for (int j = 0; j < 4; j++)
-        if (values[j] == top)
-          id = min(id, lane() + 64 * j);
-      for (int s = 32; s; s /= 2)
-        id = min(id, __shfl_down(id, s));
-      id = __shfl(id, 0);
-      if (lane() == id % 64)
-        values[id / 64] = -INFINITY;
-      if (k == 0)
-        m = top;
-      float v = expf(top - m);
-      z += v;
+        values[j] = a.route[lane() + 64 * j];
+      for (int k = 0; k < 8; k++) {
+        float top = -INFINITY;
+        for (int j = 0; j < 4; j++)
+          top = fmaxf(top, values[j]);
+        top = maxval(top);
+        int id = 256;
+        for (int j = 0; j < 4; j++)
+          if (values[j] == top)
+            id = min(id, lane() + 64 * j);
+        for (int s = 32; s; s /= 2)
+          id = min(id, __shfl_down(id, s));
+        id = __shfl(id, 0);
+        if (lane() == id % 64)
+          values[id / 64] = -INFINITY;
+        if (k == 0)
+          m = top;
+        float v = expf(top - m);
+        z += v;
+        if (!lane()) {
+          a.ids[k] = id;
+          a.ew[k] = v;
+        }
+      }
       if (!lane()) {
-        a.ids[k] = id;
-        a.ew[k] = v;
+        for (int j = 0; j < 8; j++)
+          a.ew[j] = fp16(a.ew[j] / z);
+        a.sharedGate = sig(a.sharedGate);
       }
     }
-    if (!lane()) {
-      for (int j = 0; j < 8; j++)
-        a.ew[j] = fp16(a.ew[j] / z);
-      a.sharedGate = sig(a.sharedGate);
-    }
-  }
   auto sharedInput = reinterpret_cast<uint32_t *>(r->b);
   for (int i = tid(); i < n * 256; i += nt()) {
     int t = i / 256, k = (i % 256) * 2;
@@ -362,10 +368,10 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
       run.routes[layer * n * 8 + i] = uint8_t(r[i / 8].ids[i % 8]);
   linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
   bool wide = n >= 192;
-  if (n >= 4) {
-    if (!high && n >= 2048)
+  if (n > 8) {
+    if (n >= 2048)
       group_experts<64>(r, n, plan);
-    else if (!high && n >= 1024)
+    else if (n >= 1024)
       group_experts<32>(r, n, plan);
     else if (wide)
       group_experts<16>(r, n, plan);
@@ -375,9 +381,14 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   }
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4] = __builtin_amdgcn_s_memrealtime();
-  if (wide && high)
-    wide_fp16<false>(l.w[GATEUP], r, plan);
-  else if (n >= 2048)
+  if (wide && high) {
+    if (n >= 2048)
+      wide_fp16<false, 64>(l.w[GATEUP], r, plan);
+    else if (n >= 1024)
+      wide_fp16<false, 32>(l.w[GATEUP], r, plan);
+    else
+      wide_fp16<false, 16>(l.w[GATEUP], r, plan);
+  } else if (n >= 2048)
     wide_w4<false, 64, 128>(l.w[GATEUP], r, plan);
   else if (n >= 1024)
     wide_w4<false, 32>(l.w[GATEUP], r, plan);
@@ -417,7 +428,12 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     run.ticks[440 + layer * 4 + 2] = __builtin_amdgcn_s_memrealtime();
   if (wide && high) {
     pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
-    wide_fp16<true>(l.w[DOWN], r, plan);
+    if (n >= 2048)
+      wide_fp16<true, 64>(l.w[DOWN], r, plan);
+    else if (n >= 1024)
+      wide_fp16<true, 32>(l.w[DOWN], r, plan);
+    else
+      wide_fp16<true, 16>(l.w[DOWN], r, plan);
   } else if (n >= 2048)
     wide_w4<true, 64, 128>(l.w[DOWN], r, plan);
   else if (n >= 1024)

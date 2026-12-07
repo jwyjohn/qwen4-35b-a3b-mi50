@@ -24,7 +24,12 @@ struct Layer {
 };
 // Each request tile owns these rows. All long-lived tensors live outside the tile.
 struct alignas(16) Row {
-  float res[8192], norm[8192], mix[8192], lo[256], inject[4], x[D], result[D];
+  float res[8192];
+  union {
+    float norm[8192];
+    H controlNorm[8192];
+  };
+  float mix[8192], lo[256], inject[4], x[D], result[D];
   float a[8192], b[4096], c[4096], y[4096], alpha[32], beta[32], idx[640];
   float route[256], ew[8], sharedGate;
   alignas(16) float sg[512], su[512], so[D];
@@ -169,7 +174,7 @@ __device__ void norm(float *x, float *out, const H *w, int d, int groups, int ro
   verifier_rows(rows);
   for (int i = wave(); i < rows * groups; i += waves()) {
     int g = i % groups;
-    float *src = row(x, i / groups) + g * d, *dst = row(out, i / groups) + g * d;
+    float *src = row(x, i / groups) + g * d, *dst = out ? row(out, i / groups) + g * d : nullptr;
     float a = 0;
     for (int j = lane(); j < d; j += 64)
       a = fmaf(src[j], src[j], a);
@@ -178,8 +183,10 @@ __device__ void norm(float *x, float *out, const H *w, int d, int groups, int ro
       for (int k = lane() * 2; k < d; k += 128) {
         float v0 = fp16(src[k] * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + k])));
         float v1 = fp16(src[k + 1] * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + k + 1])));
-        dst[k] = v0;
-        dst[k + 1] = v1;
+        if (out) {
+          dst[k] = v0;
+          dst[k + 1] = v1;
+        }
         row(packed, i / groups)[(g * d + k) / 2] = halfPair(v0, v1);
       }
     } else {

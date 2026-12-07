@@ -92,55 +92,76 @@ __device__ __forceinline__ void wide_w4(const H *weights, Row *rows, const int *
       }
   }
 }
-// The protected experts use the same routed records and FP32 accumulators.
-// Their portable FP16 matrices are stored as 16-channel panels on the device.
-template <bool Down> __device__ void wide_fp16(const H *weights, Row *rows, const int *plan) {
-  constexpr int K = Down ? 512 : D, N = Down ? D : 1024, tiles = N / 64;
-  const auto *records = reinterpret_cast<const ExpertGroupT<16> *>(plan + 1);
-  auto b = reinterpret_cast<uint32_t (*)[64]>(workgroup_scratch());
-  auto x = reinterpret_cast<uint32_t (*)[16]>(workgroup_scratch() + 16 * 64);
-  int lid = threadIdx.x, t = lid / 16, c = (lid % 16) * 4;
-  int channel = (lid / 64) * 16 + lid % 16, kblock = lid / 16 % 4;
-  for (int job = blockIdx.x; job < *plan * tiles; job += gridDim.x) {
-    const auto &g = records[job / tiles];
-    int col = job % tiles * 64;
-    auto w = fp16_panel(weights, g.expert * N + col + channel, K, 4);
-    int source = g.pairs[min(lid / 4, g.used - 1)];
-    const uint4 *input = reinterpret_cast<const uint4 *>(
-        Down ? reinterpret_cast<const uint32_t *>(rows[source / 8].b) + (source % 8) * (K / 2)
-             : rows[source / 8].panelInput);
-    float acc[4] = {};
-    for (int k = 0; k < K / 8; k += 4) {
-      uint4 v = w[(k + kblock) * 16];
-      b[kblock * 4][channel] = v.x;
-      b[kblock * 4 + 1][channel] = v.y;
-      b[kblock * 4 + 2][channel] = v.z;
-      b[kblock * 4 + 3][channel] = v.w;
-      if (lid < 64) {
-        uint4 v = input[k + lid % 4];
-        int i = (lid % 4) * 4, r = lid / 4;
-        x[i][r] = v.x;
-        x[i + 1][r] = v.y;
-        x[i + 2][r] = v.z;
-        x[i + 3][r] = v.w;
-      }
+// Four lanes load four K stripes from each 16-channel FP16 weight panel.
+// One block reuses these values for up to 64 routes and 128 output channels.
+template <bool Down, int Rows>
+__device__ __noinline__ void wide_fp16(const H *matrix, Row *rows, const int *plan) {
+  constexpr int K = Down ? 512 : D, N = Down ? D : 1024, Columns = 128, panels = N / Columns;
+  auto weights = reinterpret_cast<uint32_t (*)[Columns]>(workgroup_scratch());
+  auto inputs = reinterpret_cast<uint32_t (*)[Rows]>(workgroup_scratch() + 16 * Columns);
+  const auto records = reinterpret_cast<const ExpertGroupT<Rows> *>(plan + 1);
+  int lid = threadIdx.x, firstColumn = (lid % 16) * 4, laneRow = lid / 16;
+  int loadColumn = (lid / 64) * 16 + lid % 16, weightStripe = (lid / 16) % 4;
+  int loadRow = lid / 4, inputStripe = lid % 4;
+  for (int job = blockIdx.x; job < *plan * panels; job += gridDim.x) {
+    const auto &g = records[job / panels];
+    int column0 = (job % panels) * Columns;
+    auto wp = fp16_panel(matrix, g.expert * N + column0 + loadColumn, K, 4) + weightStripe * 16;
+    int pair = g.pairs[min(loadRow, g.used - 1)];
+    const Row &src = rows[pair / 8];
+    auto input = Down ? reinterpret_cast<const uint32_t *>(src.b) + (pair % 8) * (K / 2) : src.panelInput;
+    auto xp = reinterpret_cast<const uint4 *>(input) + inputStripe;
+    float acc[Rows / 16][8] = {};
+    uint4 weight0 = wp[0], weight1 = wp[8 * K], nextInput;
+    if (loadRow < Rows)
+      nextInput = *xp;
+    for (int start = 0; start < K; start += 32) {
+      stage_panel_vector(weights, 4 * weightStripe, loadColumn, weight0);
+      stage_panel_vector(weights, 4 * weightStripe, loadColumn + 64, weight1);
+      if (loadRow < Rows)
+        stage_panel_vector(inputs, inputStripe * 4, loadRow, nextInput);
       __syncthreads();
+      if (start + 32 < K) {
+        wp += 64;
+        xp += 4;
+        weight0 = wp[0];
+        weight1 = wp[8 * K];
+        if (loadRow < Rows)
+          nextInput = *xp;
+        asm volatile("" ::"v"(weight0.x));
+      }
 #pragma unroll 4
-      for (int i = 0; i < 16; i++) {
-        uint4 v = *reinterpret_cast<const uint4 *>(&b[i][c]);
-        uint32_t a = x[i][t];
-        acc[0] = dot2(v.x, a, acc[0]);
-        acc[1] = dot2(v.y, a, acc[1]);
-        acc[2] = dot2(v.z, a, acc[2]);
-        acc[3] = dot2(v.w, a, acc[3]);
+      for (int k = 0; k < 16; k++) {
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+          uint4 w = *reinterpret_cast<const uint4 *>(&weights[k][firstColumn + half * 64]);
+#pragma unroll
+          for (int r = 0; r < Rows / 16; r++) {
+            uint32_t x = inputs[k][laneRow + r * 16];
+            float *a = acc[r] + 4 * half;
+            a[0] = dot2(w.x, x, a[0]);
+            a[1] = dot2(w.y, x, a[1]);
+            a[2] = dot2(w.z, x, a[2]);
+            a[3] = dot2(w.w, x, a[3]);
+          }
+        }
       }
       __syncthreads();
     }
-    if (t < g.used) {
-      int pair = g.pairs[t];
-      Row &r = rows[pair / 8];
-      float *out = (Down ? r.expert : r.gu) + (pair % 8) * N + col + c;
-      *reinterpret_cast<float4 *>(out) = make_float4(fp16(acc[0]), fp16(acc[1]), fp16(acc[2]), fp16(acc[3]));
+#pragma unroll
+    for (int r = 0; r < Rows / 16; r++) {
+      int route = laneRow + r * 16;
+      if (route < g.used) {
+        int pair = g.pairs[route];
+        Row &dst = rows[pair / 8];
+        float *out = (Down ? dst.expert : dst.gu) + (pair % 8) * N + column0 + firstColumn;
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+          const float *a = acc[r] + half * 4;
+          *reinterpret_cast<float4 *>(out + half * 64) =
+              make_float4(fp16(a[0]), fp16(a[1]), fp16(a[2]), fp16(a[3]));
+        }
+      }
     }
   }
 }
