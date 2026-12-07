@@ -6,6 +6,7 @@ import (
 	"inkling-2-mini/internal/ojson"
 	"inkling-2-mini/internal/tokenizer"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -77,12 +78,15 @@ func qwenChat(t *tokenizer.Tokenizer, o *ojson.Object, tools chatTools) ([]int32
 		sp("</tool_call>")
 	}
 	sp("<|im_end|>\n")
-	for _, v := range msgs {
+	for _, v := range qwenToolHistory(msgs) {
 		m, ok := v.(*ojson.Object)
 		if !ok {
 			return nil, fmt.Errorf("invalid message")
 		}
 		role := m.Str("role")
+		if role == "developer" {
+			role = "system"
+		}
 		switch role {
 		case "system", "user", "assistant", "tool":
 		default:
@@ -91,7 +95,11 @@ func qwenChat(t *tokenizer.Tokenizer, o *ojson.Object, tools chatTools) ([]int32
 		sp("<|im_start|>" + role + "\n")
 		if role == "assistant" {
 			sp("<think>")
-			data(strings.TrimSpace(m.Str("reasoning_content")))
+			reasoning := m.Str("reasoning_content")
+			if _, exists := m.Get("reasoning_content"); !exists {
+				reasoning = m.Str("reasoning")
+			}
+			data(strings.TrimSpace(reasoning))
 			sp("</think>")
 		}
 		c, _ := m.Get("content")
@@ -120,6 +128,9 @@ func qwenChat(t *tokenizer.Tokenizer, o *ojson.Object, tools chatTools) ([]int32
 			}
 			fn := call.Obj("function")
 			a, _ := fn.Get("arguments")
+			if a == nil || a == "" {
+				a = ojson.NewObject()
+			}
 			if s, ok := a.(string); ok {
 				a, err = ojson.Parse([]byte(s))
 				if err != nil {
@@ -151,14 +162,89 @@ func qwenChat(t *tokenizer.Tokenizer, o *ojson.Object, tools chatTools) ([]int32
 		sp("<|im_end|>\n")
 	}
 	sp("<|im_start|>assistant\n<think>")
-	if effort == "off" {
+	if effort == "off" || tools.required {
 		sp("</think>")
+	}
+	if tools.required {
+		sp("<tool_call>")
+		data(tools.qwenPrefix())
 	}
 	return ids, nil
 }
 
+// A named or required choice continues an open Qwen invocation. The parser
+// starts with exactly the same text already present after the control token.
+func (t chatTools) qwenPrefix() string {
+	if t.forcedName == "" {
+		return "\n<function="
+	}
+	return "\n<function=" + t.forcedName + ">\n"
+}
+
+// The model associates consecutive tool replies with calls by their position.
+// Keep the supplied order when any reply has an unresolved ID.
+func qwenToolHistory(messages []ojson.Value) []ojson.Value {
+	ordered := slices.Clone(messages)
+	var positions map[string]int
+	for i := 0; i < len(ordered); {
+		m, _ := ordered[i].(*ojson.Object)
+		if m.Str("role") != "tool" {
+			positions = nil
+			if m.Str("role") == "assistant" {
+				positions = make(map[string]int)
+				for j, value := range m.Arr("tool_calls") {
+					call, _ := value.(*ojson.Object)
+					if id := call.Str("id"); id != "" {
+						positions[id] = j
+					}
+				}
+			}
+			i++
+			continue
+		}
+		start, resolved := i, true
+		for ; i < len(ordered); i++ {
+			reply, _ := ordered[i].(*ojson.Object)
+			if reply.Str("role") != "tool" {
+				break
+			}
+			if _, ok := positions[reply.Str("tool_call_id")]; !ok {
+				resolved = false
+			}
+		}
+		if resolved {
+			slices.SortStableFunc(ordered[start:i], func(a, b ojson.Value) int {
+				return positions[a.(*ojson.Object).Str("tool_call_id")] - positions[b.(*ojson.Object).Str("tool_call_id")]
+			})
+		}
+	}
+	return ordered
+}
+
 var qwenCall = regexp.MustCompile(`(?s)^\r?\n<function=([^>]+)>\r?\n(.*)</function>\r?\n$`)
-var qwenParam = regexp.MustCompile(`(?s)(?:^|\r?\n)<parameter=([^>]+)>\r?\n(.*?)\r?\n</parameter>`)
+var qwenParam = regexp.MustCompile(`(?s)^<parameter=([^>\r\n]+)>\r?\n(.*?)\r?\n</parameter>\r?\n`)
+
+// Qwen emits raw text inside each parameter tag. A declared JSON type controls
+// conversion. Keep postal codes, source code and untyped arguments verbatim.
+func qwenArgument(raw string, schema *ojson.Object) any {
+	var types []string
+	if t := schema.Str("type"); t != "" {
+		types = append(types, t)
+	}
+	for _, v := range schema.Arr("type") {
+		if t, ok := v.(string); ok {
+			types = append(types, t)
+		}
+	}
+	if len(types) == 0 || slices.Contains(types, "string") {
+		return raw
+	}
+	body := json.RawMessage(strings.TrimSpace(raw))
+	if !json.Valid(body) {
+		return raw
+	}
+	return body
+}
 
 func (p *chatOutput) qwenEndCall() chatPart {
 	raw := p.body.String()
@@ -168,13 +254,23 @@ func (p *chatOutput) qwenEndCall() chatPart {
 		p.err = fmt.Errorf("invalid Qwen4 tool call")
 		return chatPart{}
 	}
-	args := map[string]any{}
-	for _, a := range qwenParam.FindAllStringSubmatch(m[2], -1) {
-		var v any
-		if json.Unmarshal([]byte(a[2]), &v) != nil {
-			v = a[2]
+	var properties *ojson.Object
+	for _, v := range p.tools.specs {
+		spec := v.(*ojson.Object)
+		if spec.Str("name") == m[1] {
+			properties = spec.Obj("parameters").Obj("properties")
+			break
 		}
-		args[a[1]] = v
+	}
+	args := map[string]any{}
+	for body := m[2]; body != ""; {
+		param := qwenParam.FindStringSubmatch(body)
+		if param == nil {
+			p.err = fmt.Errorf("invalid Qwen4 parameter in call to %q", m[1])
+			return chatPart{}
+		}
+		args[param[1]] = qwenArgument(param[2], properties.Obj(param[1]))
+		body = body[len(param[0]):]
 	}
 	b, err := json.Marshal(map[string]any{"name": m[1], "args": args})
 	if err != nil {

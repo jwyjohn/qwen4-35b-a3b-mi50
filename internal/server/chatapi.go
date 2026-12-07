@@ -119,7 +119,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		effort, _ := qwenEffort(o)
 		out.body.Reset()
 		out.field = "reasoning"
-		if effort == "off" {
+		if tools.required {
+			out.field = "tool_calls"
+			out.body.WriteString(tools.qwenPrefix())
+		} else if effort == "off" {
 			out.field = "content"
 		}
 	}
