@@ -183,7 +183,7 @@ __device__ int dot8nibbles(uint32_t w, uint32_t a, uint32_t b, int s) {
   asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(s) : "v"(high), "v"(b));
   return s;
 }
-template <bool Down, int W, bool Cached>
+template <bool Down, int W, bool Cached, bool SingleRoute = false>
 __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pairs)[W], int used, int panel) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024;
   int col = 64 * panel + lane();
@@ -193,7 +193,9 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
 #pragma unroll
   for (int v = 0; v < W; v++) {
     int p = pairs[v];
-    if constexpr (Cached)
+    if constexpr (SingleRoute)
+      src[v] = reinterpret_cast<const int8_t *>(workgroup_scratch());
+    else if constexpr (Cached)
       src[v] = reinterpret_cast<const int8_t *>(workgroup_scratch()) + (Down ? p * K : (p / 8) * K);
     else
       src[v] = Down ? r[p / 8].qm + (p % 8) * 512 : r[p / 8].denseInput;
@@ -277,6 +279,25 @@ __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan)
   verifier_rows(n);
   constexpr int N = Down ? D : 1024, panels = N / (High ? 16 : 64);
   const H *weights = l.w[Down ? DOWN : GATEUP];
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+  if constexpr (Cached && !High && (!Down || QWEN4_VERIFY_ROWS == 2)) {
+    constexpr int width = Down ? 512 : D;
+    static_assert(panels % NW == 0);
+    // All waves in this workgroup consume panels from the same route.
+    for (int first = blockIdx.x * NW; first < n * 8 * panels; first += waves()) {
+      int pair = first / panels, slot = pair % 8;
+      Row &token = r[pair / 8];
+      const int8_t *input = Down ? token.qm + slot * width : token.denseInput;
+      if (threadIdx.x < width / 16)
+        reinterpret_cast<uint4 *>(workgroup_scratch())[threadIdx.x] = reinterpret_cast<const uint4 *>(input)[threadIdx.x];
+      __syncthreads();
+      int pairs[] = {pair};
+      panel_dot<Down, 1, true, true>(weights, r, token.ids[slot], pairs, 1, first % panels + threadIdx.x / 64);
+      __syncthreads();
+    }
+    return;
+  }
+#endif
   if constexpr (Cached) {
     constexpr int vectors = (High ? 2 : 1) * (Down ? 4096 : 2048) / 16;
     auto dst = reinterpret_cast<uint4 *>(workgroup_scratch());
