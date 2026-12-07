@@ -2,7 +2,7 @@
 #include "common.h"
 #include "index_scores.h"
 #include "sparse_attention.h"
-#include "prefill_select.h"
+#include "verify_select.h"
 namespace q4 {
 __device__ void rope(float *p, int dim, int pos) {
   for (int i = lane(); i < dim / 2; i += 64) {
@@ -191,6 +191,8 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
       run.ticks[400 + layer] = __builtin_amdgcn_s_memrealtime();
     if (window.count >= 128 && groups >= 4096)
       prefill_topk(window);
+    else if (window.count <= 4 && groups >= 16384)
+      verify_topk(window, epoch);
     else if (groups >= 4096)
       distributed_topk(window, epoch);
     else

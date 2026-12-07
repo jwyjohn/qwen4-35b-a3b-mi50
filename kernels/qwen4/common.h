@@ -162,12 +162,12 @@ __device__ float fp16(float x) { return __half2float(__float2half(x)); }
 // One wave per resident workgroup arrives at the queue's hardware barrier.
 __device__ uint32_t initial_epoch(uint32_t *) { return 0; }
 __device__ void sync(uint32_t *, uint32_t &) {
-  __threadfence();
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
   __syncthreads();
   if (threadIdx.x < 64)
     __builtin_amdgcn_ds_gws_barrier(int(gridDim.x) - 1, 0);
   __syncthreads();
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 }
 #else
 // Every resident block publishes its own sequence. Checking the flags in
