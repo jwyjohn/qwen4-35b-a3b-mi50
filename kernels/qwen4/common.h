@@ -79,6 +79,9 @@ struct alignas(16) Row {
   alignas(16) int8_t qx[D], qm[8 * 512];
   alignas(16) uint32_t aux[5 * D / 2];
   alignas(16) uint32_t panelInput[6144 / 2];
+  // Dynamic A8 codes are shared by all dense projections of one activation.
+  alignas(16) int8_t denseInput[4 * D];
+  float denseScale;
 };
 struct QCache {
   int8_t *kv;

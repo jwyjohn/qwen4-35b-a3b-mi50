@@ -19,10 +19,15 @@ func fieldNames(def string) []string {
 func (p *Pack) checkShapes() error {
 	check := func(name string, shape []int) error {
 		t, ok := p.Tensors[name]
-		if !ok || t.Format != "fp16" || !slices.Equal(t.Shape, shape) {
-			return fmt.Errorf("wrong FP16 shape for %s: %v", name, t.Shape)
+		if !ok || t.Format != p.matrixFormat(name, shape) || !slices.Equal(t.Shape, shape) {
+			return fmt.Errorf("wrong format or shape for %s: %v", name, t.Shape)
 		}
 		return nil
+	}
+	if p.Version == 2 {
+		if err := check("draft.lm_head.weight", []int{Vocab, Hidden}); err != nil {
+			return err
+		}
 	}
 	fields := fieldNames(kernels.Qwen4LayerFields)
 	shapes := [][]int{

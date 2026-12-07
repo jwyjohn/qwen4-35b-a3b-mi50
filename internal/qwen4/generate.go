@@ -29,7 +29,11 @@ func (e *Engine) initDraft() error {
 			names = append(names, fmt.Sprintf("draft.layers.%d.%s", i, field))
 		}
 	}
-	names = append(names, "draft.fc.weight", "draft.hidden_norm.weight", "draft.norm.weight", "draft.candidate_selector.hidden_projection.weight", "draft.candidate_selector.predecessor_codebook", "draft.candidate_selector.successor_codebook", "lm_head.weight")
+	head := "lm_head.weight"
+	if e.Model.Version == 2 {
+		head = "draft.lm_head.weight"
+	}
+	names = append(names, "draft.fc.weight", "draft.hidden_norm.weight", "draft.norm.weight", "draft.candidate_selector.hidden_projection.weight", "draft.candidate_selector.predecessor_codebook", "draft.candidate_selector.successor_codebook", head)
 	for _, name := range names {
 		v := e.addr[name]
 		if v == 0 {

@@ -1,5 +1,5 @@
 #pragma once
-#include "panels.h"
+#include "dense.h"
 namespace q4 {
 // Read the shared vocabulary matrix once for a target or draft block. Four
 // vocabulary rows share one wave. The greedy path reduces the scores in VRAM.
@@ -118,6 +118,54 @@ __device__ void head_dispatch(const H *w, Row *r, int n, float *logits, int *win
     head_rows<Width, false>(w, r, n, logits, nullptr, f, e);
 }
 __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f, uint32_t &e) {
+  if (dense_w4(w)) {
+    prepare_dense(r, r->panelInput, D, n, f, e);
+    dense_project(w, r, logits, D, Vocab, n, Vocab);
+    if (winners) {
+      sync(f, e);
+      // One wave per row reduces the block winners after a parallel scan.
+      for (int t = 0; t < n; t++) {
+        float best = -INFINITY;
+        int id = Vocab;
+        for (int k = tid(); k < Vocab; k += nt()) {
+          float score = logits[t * Vocab + k];
+          if (score > best) {
+            best = score;
+            id = k;
+          }
+        }
+        float v = maxval(best);
+        if (best != v)
+          id = Vocab;
+        for (int j = 32; j; j /= 2)
+          id = min(id, __shfl_down(id, j));
+        if (!lane()) {
+          r[t].a[wave()] = v;
+          r[t].b[wave()] = float(id);
+        }
+      }
+      sync(f, e);
+      for (int t = wave(); t < n; t += waves()) {
+        float best = -INFINITY;
+        int id = Vocab;
+        for (int k = lane(); k < waves(); k += 64) {
+          float v = r[t].a[k];
+          int idx = int(r[t].b[k]);
+          if (v > best || (v == best && idx < id)) {
+            best = v;
+            id = idx;
+          }
+        }
+        if (best != maxval(best))
+          id = Vocab;
+        for (int j = 32; j; j /= 2)
+          id = min(id, __shfl_down(id, j));
+        if (!lane())
+          winners[t] = id;
+      }
+    }
+    return;
+  }
   verifier_rows(n);
   if (n == 1)
     head_dispatch<1>(w, r, n, logits, winners, f, e);

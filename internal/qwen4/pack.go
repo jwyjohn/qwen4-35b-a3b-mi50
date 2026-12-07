@@ -45,7 +45,7 @@ func ReadPack(dir string) (*Pack, error) {
 	if err = json.Unmarshal(data, &p); err != nil {
 		return nil, err
 	}
-	if p.Version != 1 || p.Context != MaxContext || p.EngramRows != engRows || !slices.Equal(p.Protected, protectedLayers) {
+	if (p.Version != 1 && p.Version != 2) || p.Context != MaxContext || p.EngramRows != engRows || !slices.Equal(p.Protected, protectedLayers) {
 		return nil, fmt.Errorf("unsupported Qwen4 pack geometry or FP16 protection")
 	}
 	sizes := map[string]int64{}
@@ -89,10 +89,8 @@ func ReadPack(dir string) (*Pack, error) {
 		if t.Size != want || t.Offset < 0 || t.Offset%64 != 0 || t.Size > sizes[t.File] || t.Offset > sizes[t.File]-t.Size {
 			return nil, fmt.Errorf("invalid extent for %s", name)
 		}
-		fields := strings.Split(name, ".")
-		expert := len(fields) == 5 && fields[0] == "layers" && fields[2] == "mlp" && fields[3] == "experts"
-		if t.Format == "w4g32" && !expert {
-			return nil, fmt.Errorf("quantized sensitive tensor %s", name)
+		if t.Format == "w4g32" && !p.quantized(name, t.Shape) {
+			return nil, fmt.Errorf("unexpected W4 tensor %s", name)
 		}
 	}
 	for i := 0; i < 40; i++ {
@@ -109,7 +107,7 @@ func ReadPack(dir string) (*Pack, error) {
 		}
 	}
 	for name, shape := range map[string][]int{"embed_tokens.weight": {Vocab, Hidden}, "lm_head.weight": {Vocab, Hidden}, "draft.fc.weight": {2048, 10240}} {
-		if p.Tensors[name].Format != "fp16" || !slices.Equal(p.Tensors[name].Shape, shape) {
+		if p.Tensors[name].Format != p.matrixFormat(name, shape) || !slices.Equal(p.Tensors[name].Shape, shape) {
 			return nil, fmt.Errorf("missing or invalid %s", name)
 		}
 	}
@@ -117,4 +115,24 @@ func ReadPack(dir string) (*Pack, error) {
 		return nil, err
 	}
 	return &p, nil
+}
+
+func (p *Pack) quantized(name string, shape []int) bool {
+	fields := strings.Split(name, ".")
+	if len(fields) > 2 && fields[0] == "layers" {
+		layer, err := strconv.Atoi(fields[1])
+		if err != nil || layer < 0 || layer >= 40 || slices.Contains(protectedLayers, layer) {
+			return false
+		}
+		expert := len(fields) == 5 && fields[2] == "mlp" && fields[3] == "experts"
+		return expert || p.Version == 2 && len(shape) == 2
+	}
+	return p.Version == 2 && len(shape) == 2 && (name == "lm_head.weight" || strings.HasPrefix(name, "hyper_connection_mixer."))
+}
+
+func (p *Pack) matrixFormat(name string, shape []int) string {
+	if p.quantized(name, shape) {
+		return "w4g32"
+	}
+	return "fp16"
 }

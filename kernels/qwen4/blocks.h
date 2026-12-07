@@ -1,5 +1,6 @@
 #pragma once
 #include "expert_prefill.h"
+#include "dense.h"
 #include "gdn_state.h"
 namespace q4 {
 // Four waves normalize one residual stream. Keep each input in registers
@@ -126,22 +127,28 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
   else
     norm(r->res, nullptr, l.w[base], D, 4, n, true, reinterpret_cast<uint32_t *>(r->controlNorm));
   sync(f, e);
-  control_down(l.w[base + 1], r, n);
+  const bool quantized = dense_w4(l.w[base + 1]);
+  auto control = reinterpret_cast<const uint32_t *>(r->controlNorm);
+  if (quantized) {
+    prepare_dense(r, control, 4 * D, n, f, e);
+    dense_project(l.w[base + 1], r, r->a, 4 * D, 256, n);
+  } else {
+    control_down(l.w[base + 1], r, n);
+  }
   if (inject)
-    small_projection<4 * D, 4>(l.w[base + 3], reinterpret_cast<const uint32_t *>(r->controlNorm), r->inject,
-                               n);
+    target_projection<4 * D, 4>(l.w[base + 3], r, control, r->inject, n);
   sync(f, e);
   for (int i = tid(); i < n * 128; i += nt()) {
     Row &v = r[i / 128];
     int j = 2 * (i % 128);
     float lo = 0, hi = 0;
 #pragma unroll
-    for (int p = 0; p < control_splits(n); p++) {
+    for (int p = 0; p < (quantized ? 1 : control_splits(n)); p++) {
       lo += v.a[p * 256 + j];
       hi += v.a[p * 256 + j + 1];
     }
     float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
-    if (n <= 8 || n >= 1024)
+    if (!quantized && (n <= 8 || n >= 1024))
       reinterpret_cast<uint32_t *>(v.mix)[j / 2] = halfPair(x, y);
     else
       v.panelInput[j / 2] = halfPair(x, y);
@@ -150,7 +157,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     for (int i = tid(); i < n * 4; i += nt())
       r[i / 4].inject[i % 4] = fp16(2 * sig(.25f * r[i / 4].inject[i % 4]));
   sync(f, e);
-  if (n <= 8) {
+  if (!quantized && n <= 8) {
     if (n == 1)
       verifier_control_up<1>(l.w[base + 2], r, n);
     else if (n <= 4)
@@ -160,13 +167,15 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     sync(f, e);
     return;
   }
-  if (n >= 1024) {
+  if (!quantized && n >= 1024) {
     large_panel<3, 8, 4, 1, PanelUse::ResidualMix>(l.w[base + 2], reinterpret_cast<const uint32_t *>(r->mix),
                                                    r->x, 256, 4 * D, n, r);
     sync(f, e);
     return;
   }
-  linear_panel<256, 4 * D>(l.w[base + 2], r->panelInput, r->mix, n);
+  if (quantized)
+    prepare_dense(r, r->panelInput, 256, n, f, e);
+  target_projection<256, 4 * D>(l.w[base + 2], r, r->panelInput, r->mix, n);
   sync(f, e);
   for (int i = tid(); i < n * (D / 2); i += nt()) {
     Row &a = r[i / (D / 2)];
@@ -203,8 +212,10 @@ __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
     r[i / D].x[i % D] = __uint_as_float(uint32_t(run.pleRows[i]) << 16);
   sync(f, e);
   pack_input(r->x, r->panelInput, D, n, f, e);
-  linear_panel<D, 4 * D>(l.w[PK], r->panelInput, r->a, n);
-  linear_panel<D, D>(l.w[PV], r->panelInput, r->result, n);
+  if (dense_w4(l.w[PK]))
+    prepare_dense(r, r->panelInput, D, n, f, e);
+  target_projection<D, 4 * D>(l.w[PK], r, r->panelInput, r->a, n);
+  target_projection<D, D>(l.w[PV], r, r->panelInput, r->result, n);
   norm(r->res, r->norm, l.w[PQN], D, 4, n);
   sync(f, e);
   norm(r->a, r->mix, l.w[PKN], D, 4, n);
@@ -366,14 +377,16 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   int n = run.count, *plan = run.selected;
   uint32_t *f = run.barrier;
   bool high = layer == 0 || layer == 6 || layer == 7 || layer == 22;
-  if (n >= 256) {
-    small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
+  if (dense_w4(l.w[SG]))
+    prepare_dense(r, r->panelInput, D, n, f, e);
+  if (n >= 256 && !dense_w4(l.w[SG])) {
+    target_projection<D, 1>(l.w[SMIX], r, r->panelInput, &r->sharedGate, n);
     large_panel<0, 4, 4, 1, PanelUse::SharedRouter>(l.w[SG], r->panelInput, r->sg, D, 1280, n, r, &l);
   } else {
-    linear_panel<D, 256>(l.w[ROUTER], r->panelInput, r->route, n);
-    small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
-    linear_panel<D, 512>(l.w[SG], r->panelInput, r->sg, n);
-    linear_panel<D, 512>(l.w[SU], r->panelInput, r->su, n);
+    target_projection<D, 256>(l.w[ROUTER], r, r->panelInput, r->route, n);
+    target_projection<D, 1>(l.w[SMIX], r, r->panelInput, &r->sharedGate, n);
+    target_projection<D, 512>(l.w[SG], r, r->panelInput, r->sg, n);
+    target_projection<D, 512>(l.w[SU], r, r->panelInput, r->su, n);
   }
   if (!high && n <= 8)
     quantize_verifier_input(r, n);
@@ -436,7 +449,9 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   if (run.routes)
     for (int i = tid(); i < n * 8; i += nt())
       run.routes[layer * n * 8 + i] = uint8_t(r[i / 8].ids[i % 8]);
-  linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
+  if (dense_w4(l.w[SD]))
+    prepare_dense(r, sharedInput, 512, n, f, e);
+  target_projection<512, D>(l.w[SD], r, sharedInput, r->so, n);
   bool wide = n >= 192;
   // These prompts route only a few token/slot pairs to most experts.
   bool smallGroups = !high && n >= 32 && n < 512;
@@ -580,10 +595,12 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   bool packed = packed_gdn_input(run);
   if constexpr (!Resume) {
     if constexpr (!ProjectionReady) {
-      linear_panel<D, 8192>(l.w[GQKV], r->panelInput, r->a, n);
-      linear_panel<D, 4096>(l.w[GZ], r->panelInput, r->b, n);
-      small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
-      small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
+      if (dense_w4(l.w[GQKV]))
+        prepare_dense(r, r->panelInput, D, n, f, e);
+      target_projection<D, 8192>(l.w[GQKV], r, r->panelInput, r->a, n);
+      target_projection<D, 4096>(l.w[GZ], r, r->panelInput, r->b, n);
+      target_projection<D, 32>(l.w[GA], r, r->panelInput, r->alpha, n);
+      target_projection<D, 32>(l.w[GB], r, r->panelInput, r->beta, n);
       sync(f, e);
     }
     mark_stage(run, layer, 0);
@@ -672,7 +689,9 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   }
   sync(f, e);
   mark_stage(run, layer, 3);
-  linear_panel<4096, D>(l.w[GOUT], r->panelInput, r->result, n);
+  if (dense_w4(l.w[GOUT]))
+    prepare_dense(r, r->panelInput, 4096, n, f, e);
+  target_projection<4096, D>(l.w[GOUT], r, r->panelInput, r->result, n);
   sync(f, e);
 }
 } // namespace q4

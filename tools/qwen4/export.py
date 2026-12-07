@@ -47,6 +47,18 @@ def quantize_g32(values):
     return blocks
 
 
+def target_format(name, shape, dtype):
+    if dtype == "I64":
+        return "i64"
+    if name.startswith("layers."):
+        layer = int(name.split(".", 2)[1])
+        if layer not in PROTECTED and (EXPERT.fullmatch(name) or len(shape) == 2):
+            return "w4g32"
+    if name == "lm_head.weight" or (name.startswith("hyper_connection_mixer.") and len(shape) == 2):
+        return "w4g32"
+    return "fp16"
+
+
 def export_tensor(stream, record, fmt):
     path, offset, size, dtype, shape = record
     if dtype not in ("BF16", "I64") or size != math.prod(shape) * (8 if dtype == "I64" else 2):
@@ -100,6 +112,7 @@ def export(target, draft, dest):
                 ngrams[int(match[1])] = record
             else:
                 weights[name] = record
+    weights["draft.lm_head.weight"] = weights["lm_head.weight"]
     for key, record in tensors(draft / "model.safetensors"):
         weights["draft." + key] = record
     if sorted(ngrams) != list(range(128)) or sum(src[2] for src in ngrams.values()) != 40960917504:
@@ -117,10 +130,7 @@ def export(target, draft, dest):
         with contextlib.ExitStack() as stack:
             streams = {name: stack.enter_context((pack / name).open("xb")) for name in ("tensors.bin","embedding.bin","engram.bin")}
             for name, record in sorted(weights.items()):
-                key = EXPERT.fullmatch(name)
-                fmt = "w4g32" if key and int(key[1]) not in PROTECTED else "fp16"
-                if record[3] == "I64":
-                    fmt = "i64"
+                fmt = target_format(name, record[4], record[3])
                 file = "embedding.bin" if name == "embed_tokens.weight" else "tensors.bin"
                 stream = streams[file]
                 stream.write(bytes(-stream.tell() % 64))
@@ -131,7 +141,7 @@ def export(target, draft, dest):
         for filename in ("config.json","tiktoken.model","tokenizer_config.json","generation_config.json"):
             shutil.copyfile(target / filename, pack / filename)
         shutil.copyfile(draft / "config.json",pack / "draft.json")
-        (pack / "plan.json").write_text(json.dumps(dict(version=1,protected_layers=PROTECTED,
+        (pack / "plan.json").write_text(json.dumps(dict(version=2,protected_layers=PROTECTED,
             context=328704,engram_rows=160003584,tensors=info),indent=2) + "\n")
         os.rename(pack,dest)
 

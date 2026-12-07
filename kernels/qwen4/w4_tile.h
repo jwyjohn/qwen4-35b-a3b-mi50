@@ -1,0 +1,86 @@
+#pragma once
+#include "common.h"
+namespace q4 {
+// Expand four G32 groups per tile. Dense and routed projections use the same
+// integer dot products, FP32 group scaling, and FP16 rounding.
+template <int Rows, int Cols, class Operands>
+__device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operands &operands, int used) {
+  constexpr int columnLanes = Rows == 8 ? 32 : 16, rowLanes = 256 / columnLanes;
+  constexpr int nr = Cols / columnLanes, mr = Rows / rowLanes;
+  static_assert((4 * 8 * (Cols + Rows) + 4 * Cols) * sizeof(uint32_t) <= 32768);
+  auto data = workgroup_scratch();
+  auto w = reinterpret_cast<uint32_t(*)[8][Cols]>(data);
+  auto x = reinterpret_cast<uint32_t(*)[8][Rows]>(data + 4 * 8 * Cols);
+  auto scale = reinterpret_cast<float(*)[Cols]>(data + 4 * 8 * (Cols + Rows));
+  int lid = threadIdx.x, t = lid / columnLanes, col = (lid % columnLanes) * nr;
+  float accum[mr][nr] = {};
+  for (int block = 0; block < K / 32; block += 4) {
+#pragma unroll
+    for (int pp = 0; pp < Cols / 64; pp++) {
+      int group = lid / 64, ch = lid % 64, lc = pp * 64 + ch;
+      const uint8_t *src = base + (pp * (K / 32) + block + group) * 1152;
+      uint4 pack = reinterpret_cast<const uint4 *>(src + 128)[ch];
+      scale[group][lc] = __half2float(reinterpret_cast<const H *>(src)[ch]);
+      uint32_t words[] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        w[group][2 * j][lc] = (words[j] << 4) & 0xf0f0f0f0u;
+        w[group][2 * j + 1][lc] = words[j] & 0xf0f0f0f0u;
+      }
+    }
+    if (lid < Rows * 4) {
+      int r = lid % Rows, h = lid / Rows;
+      const int8_t *ap = operands.input(min(r, used - 1));
+      auto src = reinterpret_cast<const uint4 *>(ap + 32 * (block + h));
+      uint4 a = src[0], b = src[1];
+      uint32_t values[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        x[h][j][r] = values[j];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+      int partial[mr][nr] = {};
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        uint32_t activations[mr];
+#pragma unroll
+        for (int r = 0; r < mr; r++)
+          activations[r] = x[h][j][t + r * rowLanes];
+#pragma unroll
+        for (int off = 0; off < nr; off += 4) {
+          uint4 v = *reinterpret_cast<const uint4 *>(&w[h][j][col + off]);
+#pragma unroll
+          for (int r = 0; r < mr; r++) {
+            int *dst = partial[r] + off;
+            auto a = activations[r];
+            dst[0] = __builtin_amdgcn_sdot4(a, v.x, dst[0], false);
+            dst[1] = __builtin_amdgcn_sdot4(a, v.y, dst[1], false);
+            dst[2] = __builtin_amdgcn_sdot4(a, v.z, dst[2], false);
+            dst[3] = __builtin_amdgcn_sdot4(a, v.w, dst[3], false);
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < mr; r++)
+#pragma unroll
+        for (int c = 0; c < nr; c++)
+          accum[r][c] = fmaf(float(partial[r][c]), scale[h][col + c], accum[r][c]);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < mr; r++)
+    if (t + r * rowLanes < used) {
+      int i = t + r * rowLanes;
+      auto *out = operands.output(i) + col;
+      float sc = operands.scale(i) / 16.f;
+#pragma unroll
+      for (int c = 0; c < nr; c += 4)
+        reinterpret_cast<float4 *>(out)[c / 4] =
+            make_float4(fp16(accum[r][c] * sc), fp16(accum[r][c + 1] * sc), fp16(accum[r][c + 2] * sc),
+                        fp16(accum[r][c + 3] * sc));
+    }
+}
+} // namespace q4

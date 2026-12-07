@@ -30,7 +30,7 @@ func main() {
 func run() error {
 	calibrate := flag.Bool("calibrate", false, "measure sustainable device bandwidth and arithmetic rate")
 	probe := flag.Bool("probe", false, "check the KFD queue and GPU ABI")
-	dir := flag.String("model", "models/qwen4-g32", "exported model directory")
+	dir := flag.String("model", "models/qwen4-dense-g32", "exported model directory")
 	suite := flag.String("bench", "", "directory with fixed math.json, gpqa.json and long.json input IDs")
 	input := flag.String("ids", "", "JSON array of input token IDs")
 	capacity := flag.Int("context", qwen4.MaxContext, "total input and output capacity")

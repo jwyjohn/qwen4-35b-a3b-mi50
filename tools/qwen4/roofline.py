@@ -40,14 +40,18 @@ class Geometry:
         tensors = pack["tensors"]
         self.protected = set(pack["protected_layers"])
 
-        def matrix_bytes(test):
+        def matrix_bytes(test, fmt="fp16"):
             return sum(v["size"] for k, v in tensors.items()
-                       if v["format"] == "fp16" and len(v["shape"]) == 2 and test(k))
+                       if v["format"] == fmt and len(v["shape"]) == 2 and test(k))
 
         self.dense = matrix_bytes(lambda k: k.startswith("layers."))
-        self.head = tensors["lm_head.weight"]["size"]
+        self.dense_w4 = matrix_bytes(lambda k: k.startswith("layers."), "w4g32")
+        self.head = matrix_bytes(lambda k: k == "lm_head.weight")
+        self.head_w4 = matrix_bytes(lambda k: k == "lm_head.weight", "w4g32")
+        self.draft_head = tensors.get("draft.lm_head.weight", tensors["lm_head.weight"])["size"]
         self.vocab = tensors["lm_head.weight"]["shape"][0]
         self.final = matrix_bytes(lambda k: k.startswith("hyper_connection_mixer."))
+        self.final_w4 = matrix_bytes(lambda k: k.startswith("hyper_connection_mixer."), "w4g32")
         self.experts = []
         for layer in range(40):
             keys = [f"layers.{layer}.mlp.experts.{op}_proj" for op in ("gate_up", "down")]
@@ -63,11 +67,14 @@ class Geometry:
         if len(distinct) != 40 or any(v < 8 or v > min(n * 8, 256) for v in distinct):
             raise ValueError("invalid reference expert counts")
         # Two FLOPs per FP16 matrix element, two stored bytes per element.
-        work = Work(f16=self.dense * n + (self.head + self.final) * outputs,
-                    hbm=self.dense + sum(v * b for v, b in zip(distinct, self.experts)),
+        # A stored W4 G32 group has 18 bytes and contributes 64 INT8 ops.
+        quantized_bytes = self.dense_w4 * n + (self.head_w4 + self.final_w4) * outputs
+        work = Work(i8=quantized_bytes // 18 * 64,
+                    f16=self.dense * n + (self.head + self.final) * outputs,
+                    hbm=self.dense + self.dense_w4 + sum(v * b for v, b in zip(distinct, self.experts)),
                     host=n * 4096)
         if outputs:
-            work.hbm += self.head + self.final
+            work.hbm += self.head + self.final + self.head_w4 + self.final_w4
         # Three expert matrices per selected expert: gate, up, down.
         expert_ops = n * 8 * 3 * 2048 * 512 * 2
         work.f16 += expert_ops * len(self.protected)
@@ -92,7 +99,7 @@ class Geometry:
         rows = self.vocab if vocab_rows is None else vocab_rows
         if not 0 < rows <= self.vocab:
             raise ValueError("invalid draft vocabulary size")
-        head = self.head // self.vocab * rows
+        head = self.draft_head // self.vocab * rows
         work = Work(f16=n * self.draft + (n - 1) * (head + self.selector),
                     hbm=self.draft + head + self.selector)
         work.f16 += 5 * 16 * 128 * 4 * sum(min(2048, pos + t + 1) for t in range(n))

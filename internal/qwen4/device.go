@@ -304,7 +304,7 @@ func panelWeight(key string, t Tensor) bool {
 	if len(t.Shape) != 2 || t.Shape[0]%64 != 0 || t.Shape[1]%32 != 0 {
 		return false
 	}
-	if key == "lm_head.weight" {
+	if key == "lm_head.weight" || key == "draft.lm_head.weight" {
 		return true
 	}
 	if strings.HasPrefix(key, "draft.") {
@@ -375,6 +375,9 @@ func (e *Engine) loadWeights(dir string) error {
 		kind := e.repack
 		width := t.Shape[len(t.Shape)-1]
 		rowBytes := uint64(width / 32 * 18)
+		if t.Format == "w4g32" && len(t.Shape) == 2 && t.Shape[0] < 64 {
+			continue // Narrow dense matrices keep their portable G32 rows.
+		}
 		if t.Format != "w4g32" {
 			if !panelWeight(key, t) {
 				continue
@@ -401,6 +404,17 @@ func (e *Engine) loadWeights(dir string) error {
 		}
 	}
 	return nil
+}
+
+// KFD allocations use the low virtual address range. Dense matrix descriptors
+// carry the G32 layout in the high bit. Expert and draft descriptors stay untagged.
+func (e *Engine) matrixAddress(name string) uint64 {
+	addr := e.addr[name]
+	t := e.Model.Tensors[name]
+	if addr != 0 && len(t.Shape) == 2 && t.Format == "w4g32" {
+		return addr | (uint64(1) << 63)
+	}
+	return addr
 }
 
 func (e *Engine) descriptor(words []uint64) (uint64, error) {
@@ -538,14 +552,14 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 				name = "hyper_connection_mixer." + strings.TrimPrefix(suffix, "attn_hyper_connection.")
 				needed = j < 3
 			}
-			a := e.addr[name]
+			a := e.matrixAddress(name)
 			if a == 0 && needed {
 				return nil, fmt.Errorf("missing device tensor %s", name)
 			}
 			words = append(words, a)
 		}
 	}
-	words = append(words, e.addr["lm_head.weight"])
+	words = append(words, e.matrixAddress("lm_head.weight"))
 	if uint64(len(words)*8) != g.shape[1] {
 		return nil, fmt.Errorf("target descriptor size mismatch")
 	}
@@ -733,7 +747,7 @@ func (e *Engine) prefillSpans(arg runArgs) error {
 		uint64(arg.Count)*e.gdnInputBytes <= 256*uint64(arg.Stride)*4 {
 		return e.prefillChunks(arg)
 	}
-	if !e.chunkedGDN && !e.FusedPrefill && e.canProjectGDN(arg) {
+	if !e.chunkedGDN && !e.FusedPrefill && e.Model.Version == 1 && e.canProjectGDN(arg) {
 		return e.prefillProjections(arg)
 	}
 	// Submit copies each argument block and orders GPU writes before the next

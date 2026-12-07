@@ -1,5 +1,5 @@
 #pragma once
-#include "common.h"
+#include "dense.h"
 #include "index_scores.h"
 #include "sparse_attention.h"
 #include "verify_select.h"
@@ -94,13 +94,15 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   Row *r = run.r;
   auto f = run.barrier;
   QCache cache = run.cache->q[layer / 4];
-  linear_panel<D, 8192>(l.w[AQ], r->panelInput, r->a, n);
-  if (n >= 256) {
+  if (dense_w4(l.w[AQ]))
+    prepare_dense(r, r->panelInput, D, n, f, epoch);
+  target_projection<D, 8192>(l.w[AQ], r, r->panelInput, r->a, n);
+  if (n >= 256 && !dense_w4(l.w[AK])) {
     large_panel<0, 4, 4, 1, PanelUse::QsaKVIndex>(l.w[AK], r->panelInput, r->b, D, 1664, n, r, &l);
   } else {
-    linear_panel<D, 512>(l.w[AK], r->panelInput, r->b, n);
-    linear_panel<D, 512>(l.w[AV], r->panelInput, r->c, n);
-    linear_panel<D, 640>(l.w[IDX], r->panelInput, r->idx, n);
+    target_projection<D, 512>(l.w[AK], r, r->panelInput, r->b, n);
+    target_projection<D, 512>(l.w[AV], r, r->panelInput, r->c, n);
+    target_projection<D, 640>(l.w[IDX], r, r->panelInput, r->idx, n);
   }
   sync(f, epoch);
   mark_stage(run, layer, 0);
@@ -246,7 +248,9 @@ __device__ void qsa_output(const Layer &l, Run &run, int layer, uint32_t &epoch)
   auto f = run.barrier;
   mark_stage(run, layer, 3);
   pack_input(r->y, r->panelInput, 4096, n, f, epoch);
-  linear_panel<4096, D>(l.w[AO], r->panelInput, r->result, n);
+  if (dense_w4(l.w[AO]))
+    prepare_dense(r, r->panelInput, 4096, n, f, epoch);
+  target_projection<4096, D>(l.w[AO], r, r->panelInput, r->result, n);
   sync(f, epoch);
 }
 } // namespace q4
