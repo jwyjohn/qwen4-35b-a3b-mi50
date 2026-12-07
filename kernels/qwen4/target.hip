@@ -21,6 +21,8 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
     out[5] = sizeof(VerifyRow);
     out[6] = 16 * sizeof(GDNBlock);
     out[7] = __builtin_offsetof(Row, projectedGDN);
+    out[8] = draftPanelSize;
+    out[9] = draftPanelOffset;
   }
 }
 

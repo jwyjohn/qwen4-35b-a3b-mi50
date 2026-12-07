@@ -57,7 +57,7 @@ func (e *Engine) initDraft() error {
 	if err != nil {
 		return err
 	}
-	e.candidates, err = e.d.Alloc(4096, kfd.GTT)
+	e.candidates, err = e.d.Alloc(draftBufferWords*4, kfd.GTT)
 	if err != nil {
 		return err
 	}
@@ -101,9 +101,7 @@ func (e *Engine) draft(anchor int32, panels []int32) ([]int32, error) {
 	a.Count = 8
 	a.Anchor = anchor
 	a.VocabPanels = int32(len(panels))
-	// The GPU writes four 7-by-16 lattice arrays after its 80-word header.
-	const panelOffset = 80 + 4*7*16
-	copy(unsafe.Slice((*int32)(e.candidates.Ptr()), 1024)[panelOffset:], panels)
+	copy(unsafe.Slice((*int32)(e.candidates.Ptr()), draftBufferWords)[draftPanelOffset:], panels)
 	// The draft reads embeddings. The target also needs the anchor's Engram row.
 	submit(e.GPU, e.propose, e.draftGroups, &a)
 	_, readErr := e.eng.Gather(e.History, []int32{anchor}, e.ple.Bytes())

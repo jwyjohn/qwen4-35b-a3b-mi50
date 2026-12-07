@@ -152,16 +152,17 @@ __device__ __forceinline__ float scaled_half(float value, float scale) {
 // Each workgroup computes Columns outputs for Width consecutive tokens.
 template <int Width, int Columns, bool Listed = false, bool Greedy = false, int GroupOffset = 0>
 __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
-                                            const int *selected = nullptr) {
+                                        const int *selected = nullptr) {
   // A verifier block has up to eight rows. One lane tracks one vocabulary column per row.
-  static_assert(!Greedy || (Columns == 32 && Width <= 8 && !Listed));
+  static_assert(!Greedy || ((Columns == 32 || (Columns == 64 && Width == 2)) && Width <= 8 && !Listed));
   float best = -INFINITY;
   int winner = Vocab;
   constexpr int Parts = 256 / Columns;
   const int groups = k / 32, tiles = m / Columns;
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
   auto partial = reinterpret_cast<float(*)[Width][Columns]>(workgroup_scratch());
-  constexpr bool stageInputs = Greedy && Width != 2;
+  constexpr int localParts = Columns == 64 ? 2 : 1;
+  constexpr bool stageInputs = localParts == 2 || (Greedy && Width != 2);
   auto inputGroups = reinterpret_cast<uint4 *>(workgroup_scratch() + 4 * Width * Columns);
   if constexpr (stageInputs) {
     // Every vocabulary panel uses the same activations. Store both vectors
@@ -180,36 +181,44 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
       first = (first + GroupOffset) % 120;
   for (int job = first; job < ((n + Width - 1) / Width) * tiles; job += gridDim.x) {
     const int t0 = job / tiles * Width, c = job % tiles * Columns + ch;
-    // Listed vocabulary panels contain 512 consecutive rows. The output stays compact.
-    const int weightColumn = Listed ? 512 * selected[c / 512] + c % 512 : c;
+    // Listed vocabulary panels contain consecutive rows. The output stays compact.
+    const int weightColumn = Listed ? draftPanelSize * selected[c / draftPanelSize] + c % draftPanelSize : c;
     const uint8_t *panel = w + size_t(weightColumn / 64) * groups * 1152;
-    float acc[Width] = {};
-    for (int g = part; g < groups; g += Parts) {
-      const auto *p = panel + g * 1152;
-      uint4 wt = reinterpret_cast<const uint4 *>(p + 128)[c % 64];
-      uint32_t words[4] = {wt.x, wt.y, wt.z, wt.w};
-      float scale = __half2float(reinterpret_cast<const H *>(p)[c % 64]);
+    // A full wave covers a 64-column panel. Keep both original K stripes
+    // in separate accumulators so every score uses the same reduction tree.
+    float acc[localParts][Width] = {};
+    for (int firstGroup = part * localParts; firstGroup < groups; firstGroup += Parts * localParts) {
 #pragma unroll
-      for (int t = 0; t < Width; t++) {
-        const uint4 *x;
-        if constexpr (stageInputs)
-          x = inputGroups + (g * Width + t) * 2;
-        else
-          x = reinterpret_cast<const uint4 *>(r[min(t0 + t, n - 1)].denseInput + 32 * g);
-        uint4 a = x[0], b = x[1];
-        uint32_t v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        int dot = 0;
+      for (int neighbor = 0; neighbor < localParts; neighbor++) {
+        int g = firstGroup + neighbor;
+        const auto *p = panel + g * 1152;
+        uint4 wt = reinterpret_cast<const uint4 *>(p + 128)[c % 64];
+        uint32_t words[4] = {wt.x, wt.y, wt.z, wt.w};
+        float scale = __half2float(reinterpret_cast<const H *>(p)[c % 64]);
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-          dot = __builtin_amdgcn_sdot4((words[j] << 4) & 0xf0f0f0f0u, v[2 * j], dot, false);
-          dot = __builtin_amdgcn_sdot4(words[j] & 0xf0f0f0f0u, v[2 * j + 1], dot, false);
+        for (int t = 0; t < Width; t++) {
+          const uint4 *x;
+          if constexpr (stageInputs)
+            x = inputGroups + (g * Width + t) * 2;
+          else
+            x = reinterpret_cast<const uint4 *>(r[min(t0 + t, n - 1)].denseInput + 32 * g);
+          uint4 a = x[0], b = x[1];
+          uint32_t v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+          int dot = 0;
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            dot = __builtin_amdgcn_sdot4((words[j] << 4) & 0xf0f0f0f0u, v[2 * j], dot, false);
+            dot = __builtin_amdgcn_sdot4(words[j] & 0xf0f0f0f0u, v[2 * j + 1], dot, false);
+          }
+          acc[neighbor][t] = fmaf(float(dot), scale, acc[neighbor][t]);
         }
-        acc[t] = fmaf(float(dot), scale, acc[t]);
       }
     }
 #pragma unroll
     for (int t = 0; t < Width; t++) {
-      float v = acc[t];
+      float v = acc[0][t];
+      if constexpr (localParts == 2)
+        v += acc[1][t];
 #pragma unroll
       for (int shift = 32; shift >= Columns; shift /= 2)
         v += __shfl_down(v, shift);

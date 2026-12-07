@@ -107,10 +107,14 @@ func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime ti
 	return best
 }
 
-// The draft reads contiguous 512-token panels of the shared output head.
+// The draft reads contiguous panels of the shared output head.
 // A target correction in a new panel requests another full-vocabulary draft.
-const draftPanelSize = 512
-const draftPanels = Vocab / draftPanelSize
+const (
+	draftPanelSize   = 256
+	draftPanels      = Vocab / draftPanelSize
+	draftPanelOffset = 80 + 4*7*16 // Header and four candidate lattice arrays.
+	draftBufferWords = draftPanelOffset + draftPanels
+)
 
 type draftVocabulary struct {
 	prompt         [draftPanels]bool
@@ -120,10 +124,13 @@ type draftVocabulary struct {
 }
 
 func (v *draftVocabulary) init(prompt []int32) {
-	for i := range 32 {
+	for i := range 16384 / draftPanelSize {
 		v.prompt[i] = true
 	}
-	v.prompt[draftPanels-1] = true // Chat controls and stop tokens.
+	// The final 512 IDs include the chat controls and both stop tokens.
+	for i := (Vocab - 512) / draftPanelSize; i < draftPanels; i++ {
+		v.prompt[i] = true
+	}
 	for _, token := range prompt {
 		v.prompt[token/draftPanelSize] = true
 	}

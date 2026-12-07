@@ -199,6 +199,11 @@ func OpenGPU() (*GPU, error) {
 	for i := range g.shape {
 		g.shape[i] = binary.LittleEndian.Uint64(sizes.Bytes()[8*i:])
 	}
+	panelSize := binary.LittleEndian.Uint64(sizes.Bytes()[64:])
+	panelOffset := binary.LittleEndian.Uint64(sizes.Bytes()[72:])
+	if panelSize != draftPanelSize || panelOffset != draftPanelOffset {
+		return nil, fmt.Errorf("draft vocabulary ABI mismatch: GPU panel size %d, offset %d", panelSize, panelOffset)
+	}
 	g.gdnInputBytes = binary.LittleEndian.Uint64(sizes.Bytes()[48:])
 	g.projection.rowOffset = binary.LittleEndian.Uint64(sizes.Bytes()[56:])
 	if g.projection.rowOffset == 0 || g.projection.rowOffset+gdnProjectionWidth*2 > g.shape[0] || g.gdnInputBytes == 0 || g.shape[3] != uint64(unsafe.Sizeof(runArgs{})) || g.shape[0] < 4*8192 || g.shape[4] != uint64(len(strings.Split(strings.TrimSpace(kernels.Qwen4LayerFields), "\n"))) {

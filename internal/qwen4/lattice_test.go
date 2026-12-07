@@ -88,7 +88,7 @@ func TestDraftVocabularyRefresh(t *testing.T) {
 	if len(panels) == 0 || !slices.IsSorted(panels) {
 		t.Fatal("draft panels must be nonempty and ordered")
 	}
-	for _, id := range []int32{0, promptID, 181234, Vocab - 1} {
+	for _, id := range []int32{0, 16383, promptID, 181234, 248044, 248046, Vocab - 1} {
 		if !slices.Contains(panels, id/draftPanelSize) {
 			t.Fatalf("draft omitted token %d", id)
 		}

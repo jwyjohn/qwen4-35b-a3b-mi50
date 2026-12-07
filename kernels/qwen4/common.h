@@ -6,6 +6,9 @@ namespace q4 {
 using H = __half;
 constexpr int D = 2048;
 constexpr int Vocab = 248320;
+constexpr int draftPanelSize = 256;
+constexpr int draftPanelOffset = 80 + 4 * 7 * 16;
+static_assert(draftPanelSize % 64 == 0 && Vocab % draftPanelSize == 0);
 constexpr int NW = 4; // four wave64s per workgroup
 // Fixed-width verifier code objects use the same target source and ABI.
 __device__ __forceinline__ void verifier_rows(int rows) {

@@ -23,9 +23,6 @@ struct DraftRun {
   int *ids;
   int start, count, anchor, vocabPanels;
 };
-constexpr int draftPanelSize = 512;
-constexpr int draftPanelOffset = 80 + 4 * 7 * 16;
-static_assert(Vocab % draftPanelSize == 0 && draftPanelOffset + Vocab / draftPanelSize <= 1024);
 // Record a compact numeric trace for diagnosing an invalid proposal.
 __device__ void draft_probe(DraftRun &a, float *v, int n, int stage) {
   if (wave() != 0 || !a.ids[16])

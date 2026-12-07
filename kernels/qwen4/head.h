@@ -53,7 +53,7 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
   }
   for (int group = wave(); group < (Listed ? scored : Vocab) / cols; group += waves()) {
     int slot = group * cols + lane() % cols;
-    int id = Listed ? panels[slot / 512] * 512 + slot % 512 : slot;
+    int id = Listed ? panels[slot / draftPanelSize] * draftPanelSize + slot % draftPanelSize : slot;
     const uint4 *weights = fp16_panel(w, id, D, 2);
     float acc[Width] = {};
     constexpr int stripes = 64 / cols, burst = 4;
@@ -129,13 +129,16 @@ __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uin
       if (n == 1)
         dense_short<1, 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
       else if (n <= 4)
-        dense_short<verifier_width(4), 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
+        dense_short<verifier_width(4), verifier_width(4) == 2 ? 64 : 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
       else
         dense_short<verifier_width(8), 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
       sync(f, e);
       reduce_head_winners(r, n, gridDim.x, winners);
     } else {
-      dense_project(w, r, logits, D, Vocab, n, Vocab);
+      if constexpr (verifier_width(4) == 2)
+        dense_short<2, 64>(dense_bytes(w), r, logits, D, Vocab, n, Vocab);
+      else
+        dense_project(w, r, logits, D, Vocab, n, Vocab);
     }
     return;
   }
