@@ -46,33 +46,60 @@ __device__ void norm_control(Row *rows, const H *weights, int count) {
   }
 }
 // Four waves project the same eight feature indices in four residual streams.
-template <int Width> __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int count) {
+template <int Width, bool W4 = false>
+__device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int count) {
   verifier_rows(count);
-  constexpr int cols = 8, chunks = 32;
+  constexpr int cols = 8, chunks = W4 ? 16 : 32;
   int lid = threadIdx.x, ch = lane() % cols, shard = lane() / cols, stream = lid / 64;
   auto inputs = reinterpret_cast<uint4(*)[chunks]>(workgroup_scratch());
-  auto gate = reinterpret_cast<float (*)[Width][cols]>(inputs + Width);
+  auto gate = reinterpret_cast<float(*)[Width][cols]>(inputs + Width);
   for (int j = lid; j < count * chunks; j += 256)
-    inputs[j / chunks][j % chunks] = reinterpret_cast<const uint4 *>(rows[j / chunks].mix)[j % chunks];
+    inputs[j / chunks][j % chunks] = W4 ? reinterpret_cast<const uint4 *>(rows[j / chunks].denseInput)[j % chunks]
+                                        : reinterpret_cast<const uint4 *>(rows[j / chunks].mix)[j % chunks];
   __syncthreads();
   for (int tile = blockIdx.x; tile < D / cols; tile += gridDim.x) {
     int feature = tile * cols + ch;
-    auto weights = fp16_panel(w, stream * D + feature, 256, 3);
     uint4 wt[4];
+    float groupScale;
+    if constexpr (W4) {
+      int c = stream * D + feature;
+      auto panel = dense_bytes(w) + (size_t(c / 64) * 8 + shard) * 1152;
+      wt[0] = reinterpret_cast<const uint4 *>(panel + 128)[c % 64];
+      groupScale = __half2float(reinterpret_cast<const H *>(panel)[c % 64]);
+    } else {
+      auto weights = fp16_panel(w, stream * D + feature, 256, 3);
 #pragma unroll
-    for (int k = 0; k < 4; k++)
-      wt[k] = weights[(shard + 8 * k) * cols];
+      for (int k = 0; k < 4; k++)
+        wt[k] = weights[(shard + 8 * k) * cols];
+    }
 #pragma unroll
     for (int t = 0; t < Width; t++) {
       if (t >= count)
         break;
       float acc = 0;
+      if constexpr (W4) {
+        uint4 a = inputs[t][2 * shard], b = inputs[t][2 * shard + 1];
+        uint32_t x[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        uint32_t codes[] = {wt[0].x, wt[0].y, wt[0].z, wt[0].w};
+        int dot = 0;
 #pragma unroll
-      for (int k = 0; k < 4; k++)
-        acc = packed_dot8(wt[k], inputs[t][shard + 8 * k], acc);
+        for (int k = 0; k < 4; k++) {
+          dot = __builtin_amdgcn_sdot4((codes[k] << 4) & 0xf0f0f0f0u, x[2 * k], dot, false);
+          dot = __builtin_amdgcn_sdot4(codes[k] & 0xf0f0f0f0u, x[2 * k + 1], dot, false);
+        }
+        acc = float(dot) * groupScale;
 #pragma unroll
-      for (int sh = 32; sh >= cols; sh /= 2)
-        acc += __shfl_down(acc, sh);
+        for (int shift = cols; shift < 64; shift *= 2)
+          acc += __shfl_down(acc, shift);
+        acc *= rows[t].denseScale / 16.f;
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+          acc = packed_dot8(wt[k], inputs[t][shard + 8 * k], acc);
+#pragma unroll
+        for (int shift = 32; shift >= cols; shift /= 2)
+          acc += __shfl_down(acc, shift);
+      }
       if (lane() < cols)
         gate[stream][t][ch] = sig(fp16(acc));
     }
@@ -92,6 +119,14 @@ template <int Width> __device__ __noinline__ void verifier_control_up(const H *w
     }
     __syncthreads();
   }
+}
+template <bool W4> __device__ void short_control_up(const H *w, Row *r, int n) {
+  if (n == 1)
+    verifier_control_up<1, W4>(w, r, n);
+  else if (n <= 4)
+    verifier_control_up<verifier_width(4), W4>(w, r, n);
+  else
+    verifier_control_up<verifier_width(8), W4>(w, r, n);
 }
 // One wave updates a complete residual stream. Each lane keeps its 32
 // channels until all lanes have the reciprocal RMS.
@@ -157,13 +192,13 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     for (int i = tid(); i < n * 4; i += nt())
       r[i / 4].inject[i % 4] = fp16(2 * sig(.25f * r[i / 4].inject[i % 4]));
   sync(f, e);
-  if (!quantized && n <= 8) {
-    if (n == 1)
-      verifier_control_up<1>(l.w[base + 2], r, n);
-    else if (n <= 4)
-      verifier_control_up<verifier_width(4)>(l.w[base + 2], r, n);
-    else
-      verifier_control_up<verifier_width(8)>(l.w[base + 2], r, n);
+  if (n <= 8) {
+    if (quantized) {
+      prepare_dense<256>(r, r->panelInput, n, f, e);
+      short_control_up<true>(l.w[base+2],r,n);
+    } else {
+      short_control_up<false>(l.w[base+2],r,n);
+    }
     sync(f, e);
     return;
   }

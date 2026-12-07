@@ -83,11 +83,21 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
         qsa_attention(run, i, epoch);
         qsa_output(layer, run, i, epoch);
       } else {
-        if constexpr (ProjectGDN) {
+        if (Span && !ChunkGDN && dense_w4(layer.w[GQKV]) && (ProjectGDN || run.count >= 256)) {
+          prepare_dense<D>(r, r->panelInput, run.count, run.barrier, epoch);
+          target_projection<D, 32>(layer.w[GA], r, r->panelInput, r->alpha, run.count);
+          target_projection<D, 32>(layer.w[GB], r, r->panelInput, r->beta, run.count);
+          if constexpr (ProjectGDN)
+            return;
+          project_w4_input(layer, run);
+          sync(run.barrier, epoch);
+          gdn<false, false, true>(layer, run, i, epoch);
+        } else if constexpr (ProjectGDN) {
           stage_gdn_projection(layer, run);
           return;
+        } else {
+          gdn<ChunkGDN>(layer, run, i, epoch);
         }
-        gdn<ChunkGDN>(layer, run, i, epoch);
         if constexpr (ChunkGDN)
           return;
       }
@@ -125,12 +135,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
   forward_layers<false>(run);
 }
 #ifndef QWEN4_VERIFY_ROWS
-extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run) {
-  forward_layers<true>(run);
-}
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run) { forward_layers<true>(run); }
 #ifdef QWEN4_GWS
 // The first span embeds the input. Later spans resume after state propagation
 // or sparse attention. Both entries use the target megakernel's resident grid.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_project_w4(Run run) {
+  project_w4_input(run.target->layers[run.first], run);
+}
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_begin(Run run) {
   forward_layers<true, false, true>(run);
 }

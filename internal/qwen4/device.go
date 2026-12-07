@@ -31,9 +31,9 @@ type chunkKernels struct {
 }
 
 type projectionKernels struct {
-	begin, resume, gemm *kfd.Kernel
-	resident            uint32
-	rowOffset           uint64
+	begin, resume, gemm, w4 *kfd.Kernel
+	resident                uint32
+	rowOffset               uint64
 }
 
 type GPU struct {
@@ -117,7 +117,7 @@ func OpenGPU() (*GPU, error) {
 			return nil, err
 		}
 		for name, out := range map[string]**kfd.Kernel{
-			"qwen4_projection_begin": &g.projection.begin, "qwen4_projection_resume": &g.projection.resume,
+			"qwen4_project_w4": &g.projection.w4, "qwen4_projection_begin": &g.projection.begin, "qwen4_projection_resume": &g.projection.resume,
 			"qwen4_chunk_begin": &g.chunks.begin, "qwen4_chunk_resume": &g.chunks.resume,
 			"qwen4_gdn_factors": &g.chunks.factors, "qwen4_gdn_propagate": &g.chunks.propagate,
 		} {
@@ -747,7 +747,7 @@ func (e *Engine) prefillSpans(arg runArgs) error {
 		uint64(arg.Count)*e.gdnInputBytes <= 256*uint64(arg.Stride)*4 {
 		return e.prefillChunks(arg)
 	}
-	if !e.chunkedGDN && !e.FusedPrefill && e.Model.Version == 1 && e.canProjectGDN(arg) {
+	if !e.chunkedGDN && !e.FusedPrefill && e.canProjectGDN(arg) {
 		return e.prefillProjections(arg)
 	}
 	// Submit copies each argument block and orders GPU writes before the next

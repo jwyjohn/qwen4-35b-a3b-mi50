@@ -1,6 +1,7 @@
 package qwen4
 
 import (
+	"slices"
 	"unsafe"
 
 	"inkling-2-mini/internal/kfd"
@@ -51,6 +52,8 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 		span = e.projection.resume
 		if layer%4 == 3 {
 			enqueue(e.GPU, e.sparsePrefill, min(n*2, e.groups*32), &arg)
+		} else if e.Model.Version == 2 && !slices.Contains(protectedLayers, int(layer)) {
+			enqueue(e.GPU, e.projection.w4, e.groups*16, &arg)
 		} else {
 			e.q.Submit(&kfd.Dispatch{
 				Kernel: e.projection.gemm, Grid: [3]uint32{gemm.GridM * 256, gemm.GridN, 1},

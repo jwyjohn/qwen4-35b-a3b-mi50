@@ -173,6 +173,23 @@ struct DenseOperands {
   __device__ float *output(int i) const { return row(dst, i); }
   __device__ float scale(int i) const { return rows[i].denseScale; }
 };
+struct ProjectedOperands {
+  Row *rows;
+  int offset;
+  __device__ const int8_t *input(int i) const { return rows[i].denseInput; }
+  __device__ H *output(int i) const { return rows[i].projectedGDN + offset; }
+  __device__ float scale(int i) const { return rows[i].denseScale; }
+};
+// QKV and Z share the A8 input. Store their rounded results in convolution order.
+__device__ __noinline__ void project_w4_input(const Layer &layer, Run &run) {
+  constexpr int rows = 64, columns = 128, panels = (8192 + 4096) / columns;
+  for (int job = blockIdx.x; job < ((run.count + rows - 1) / rows) * panels; job += gridDim.x) {
+    int t = job / panels * rows, col = job % panels * columns;
+    int offset = col < 8192 ? col : col - 8192;
+    auto w = dense_bytes(layer.w[col < 8192 ? GQKV : GZ]) + size_t(offset / 64) * (D / 32) * 1152;
+    w4_tile<rows, columns>(w, D, ProjectedOperands{run.r + t, col}, min(rows, run.count - t));
+  }
+}
 template <int Rows, int Cols>
 __device__ __forceinline__ void dense_tile(const uint8_t *w, Row *r, float *out, int k, int used, int panel) {
   int col = panel * Cols;

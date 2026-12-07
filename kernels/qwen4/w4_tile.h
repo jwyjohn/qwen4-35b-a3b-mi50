@@ -1,6 +1,14 @@
 #pragma once
 #include "common.h"
 namespace q4 {
+__device__ __forceinline__ void store_w4(float *dst, float a, float b, float c, float d) {
+  *reinterpret_cast<float4 *>(dst) = make_float4(fp16(a), fp16(b), fp16(c), fp16(d));
+}
+__device__ __forceinline__ void store_w4(H *dst, float a, float b, float c, float d) {
+  // Match the round-to-nearest target projection before writing four halves.
+  *reinterpret_cast<uint2 *>(dst) = make_uint2(__builtin_bit_cast(uint32_t, __floats2half2_rn(a, b)),
+                                               __builtin_bit_cast(uint32_t, __floats2half2_rn(c, d)));
+}
 // Expand four G32 groups per tile. Dense and routed projections use the same
 // integer dot products, FP32 group scaling, and FP16 rounding.
 template <int Rows, int Cols, class Operands>
@@ -12,7 +20,7 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
   auto w = reinterpret_cast<uint32_t(*)[8][Cols]>(data);
   auto x = reinterpret_cast<uint32_t(*)[8][Rows]>(data + 4 * 8 * Cols);
   auto scale = reinterpret_cast<float(*)[Cols]>(data + 4 * 8 * (Cols + Rows));
-  int lid = threadIdx.x, t = lid / columnLanes, col = (lid % columnLanes) * nr;
+  int lid = threadIdx.x, t = lid / columnLanes, col = (lid % columnLanes) * 4;
   float accum[mr][nr] = {};
   for (int block = 0; block < K / 32; block += 4) {
 #pragma unroll
@@ -50,7 +58,7 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
           activations[r] = x[h][j][t + r * rowLanes];
 #pragma unroll
         for (int off = 0; off < nr; off += 4) {
-          uint4 v = *reinterpret_cast<const uint4 *>(&w[h][j][col + off]);
+          uint4 v = *reinterpret_cast<const uint4 *>(&w[h][j][col + (off / 4) * columnLanes * 4]);
 #pragma unroll
           for (int r = 0; r < mr; r++) {
             int *dst = partial[r] + off;
@@ -66,7 +74,7 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
       for (int r = 0; r < mr; r++)
 #pragma unroll
         for (int c = 0; c < nr; c++)
-          accum[r][c] = fmaf(float(partial[r][c]), scale[h][col + c], accum[r][c]);
+          accum[r][c] = fmaf(float(partial[r][c]), scale[h][col + (c / 4) * columnLanes * 4 + c % 4], accum[r][c]);
     }
     __syncthreads();
   }
@@ -78,9 +86,8 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
       float sc = operands.scale(i) / 16.f;
 #pragma unroll
       for (int c = 0; c < nr; c += 4)
-        reinterpret_cast<float4 *>(out)[c / 4] =
-            make_float4(fp16(accum[r][c] * sc), fp16(accum[r][c + 1] * sc), fp16(accum[r][c + 2] * sc),
-                        fp16(accum[r][c + 3] * sc));
+        store_w4(out + (c / 4) * columnLanes * 4, accum[r][c] * sc, accum[r][c + 1] * sc, accum[r][c + 2] * sc,
+                 accum[r][c + 3] * sc);
     }
 }
 } // namespace q4
