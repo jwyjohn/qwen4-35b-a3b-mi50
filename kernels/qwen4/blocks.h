@@ -134,8 +134,8 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     return;
   }
   if (n >= 1024) {
-    large_panel<3, 8, 4, 1, true>(l.w[base + 2], reinterpret_cast<const uint32_t *>(r->mix), r->x, 256, 4 * D,
-                                  n, r);
+    large_panel<3, 8, 4, 1, PanelUse::ResidualMix>(l.w[base + 2], reinterpret_cast<const uint32_t *>(r->mix),
+                                                   r->x, 256, 4 * D, n, r);
     sync(f, e);
     return;
   }
@@ -307,10 +307,15 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   int n = run.count, *plan = run.selected;
   uint32_t *f = run.barrier;
   bool high = layer == 0 || layer == 6 || layer == 7 || layer == 22;
-  linear_panel<D, 256>(l.w[ROUTER], r->panelInput, r->route, n);
-  small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
-  linear_panel<D, 512>(l.w[SG], r->panelInput, r->sg, n);
-  linear_panel<D, 512>(l.w[SU], r->panelInput, r->su, n);
+  if (n >= 256) {
+    small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
+    large_panel<0, 4, 4, 1, PanelUse::SharedRouter>(l.w[SG], r->panelInput, r->sg, D, 1280, n, r, &l);
+  } else {
+    linear_panel<D, 256>(l.w[ROUTER], r->panelInput, r->route, n);
+    small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
+    linear_panel<D, 512>(l.w[SG], r->panelInput, r->sg, n);
+    linear_panel<D, 512>(l.w[SU], r->panelInput, r->su, n);
+  }
   if (!high && n <= 8)
     quantize_verifier_input(r, n);
   else if (!high)

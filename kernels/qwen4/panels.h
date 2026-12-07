@@ -162,9 +162,12 @@ __device__ __forceinline__ void stage_panel_vector(uint32_t (*tile)[Columns], in
 
 // Each lane updates eight rows and eight channels. Fetch the next K stripe
 // before consuming the current stripe in LDS.
-template <int Shift, int ColumnStripe = 8, int RowStripe = 8, int Splits = 1, bool MixControls = false>
+enum class PanelUse { Linear, ResidualMix, SharedRouter };
+template <int Shift, int ColumnStripe = 8, int RowStripe = 8, int Splits = 1, PanelUse Use = PanelUse::Linear>
 __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, float *out, int kdim, int m,
-                                         int rows, Row *controls = nullptr) {
+                                         int rows, Row *controls = nullptr, const Layer *layer = nullptr) {
+  constexpr bool MixControls = Use == PanelUse::ResidualMix;
+  static_assert(Use != PanelUse::SharedRouter || (Shift == 0 && Splits == 1));
   static_assert(!MixControls || (ColumnStripe == 8 && RowStripe == 4 && Splits == 1));
   auto weights = reinterpret_cast<uint32_t (*)[128]>(workgroup_scratch());
   auto inputs = weights + 16;
@@ -172,12 +175,21 @@ __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, floa
   for (int job = blockIdx.x; job < Splits * (m / 128) * ((rows + 127) / 128); job += gridDim.x) {
     int tile = job / Splits, k0 = (job % Splits) * (kdim / Splits);
     int c0 = tile % (m / 128) * (MixControls ? 32 : 128), t0 = tile / (m / 128) * 128;
+    const H *weight = w;
+    float *output = out;
+    if constexpr (Use == PanelUse::SharedRouter) {
+      // A single tile queue covers the two shared projections and the router.
+      // All three consume the same packed activations.
+      weight = c0 < 512 ? w : c0 < 1024 ? layer->w[SU] : layer->w[ROUTER];
+      output = c0 < 512 ? out : c0 < 1024 ? controls->su : controls->route;
+      c0 %= 512;
+    }
     constexpr int physical = 1 << Shift;
     int sourceCol = (lid / (4 * physical)) * physical + lid % physical, sourceGroup = lid / physical % 4;
     // Interleave the four residual streams in LDS. Two adjacent outputs then belong to one lane.
     int channel = MixControls ? sourceCol % 32 + (sourceCol / 32) * D : sourceCol;
     int slot = MixControls ? (sourceCol % 32 / 2) * 8 + sourceCol % 2 + sourceCol / 32 * 2 : sourceCol;
-    auto w0 = fp16_panel(w, c0 + channel, kdim, Shift) + (sourceGroup + k0 / 8) * physical;
+    auto w0 = fp16_panel(weight, c0 + channel, kdim, Shift) + (sourceGroup + k0 / 8) * physical;
     // Duplicated tail rows supply a valid source address. Only valid rows are written.
     auto x0 = reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4, rows - 1))) + lid % 4 + k0 / 8;
     auto x1 =
@@ -237,7 +249,7 @@ __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, floa
       } else {
 #pragma unroll
         for (int j = 0; j < 8; j += 4) {
-          auto dest = reinterpret_cast<float4 *>(row(out, t) + (job % Splits) * m + c0 + col +
+          auto dest = reinterpret_cast<float4 *>(row(output, t) + (job % Splits) * m + c0 + col +
                                                  (j / ColumnStripe) * 16 * ColumnStripe + j % ColumnStripe);
           if constexpr (Splits > 1)
             *dest = make_float4(acc[i][j], acc[i][j + 1], acc[i][j + 2], acc[i][j + 3]);
