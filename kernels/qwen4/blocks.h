@@ -1029,11 +1029,19 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
     if (dense_w4(l.w[GOUT]))
       prepare_dense<4096>(r, r->panelInput, n, f, e);
   }
-#if QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
-  if (dense_w4(l.w[GOUT]))
+#if QWEN4_VERIFY_ROWS >= 2
+  if (dense_w4(l.w[GOUT])) {
+#if QWEN4_VERIFY_ROWS == 8
+    // Eight A8 rows fill the LDS. Reduce each panel inside a wave.
+    auto groups = reinterpret_cast<uint4 *>(workgroup_scratch());
+    stage_dense_rows<8, 4096>(groups, r, 8);
+    for (int panel = wave(); panel < D / 4; panel += waves())
+      gdn_wave_columns<8, 4, 4096>(l.w[GOUT], groups, r, r->result, panel);
+#else
     dense_short<QWEN4_VERIFY_ROWS, 16, false, DenseOutput::Projection, 0, 1, 4096>(
         dense_bytes(l.w[GOUT]), r, r->result, 4096, D, n, 0);
-  else
+#endif
+  } else
 #endif
     target_projection<4096, D>(l.w[GOUT], r, r->panelInput, r->result, n);
   sync(f, e);

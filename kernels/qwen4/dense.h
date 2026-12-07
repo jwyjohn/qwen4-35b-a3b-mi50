@@ -281,11 +281,12 @@ __device__ void dense_verify(const uint8_t *w, Row *r, float *out, int k, int m,
   else
     dense_short<Width, 32>(w, r, out, k, m, n, stride);
 }
-// A wave computes a tile of the QKV or Z projection. Keep the same K
+// A wave computes one GDN projection panel. Keep the same K
 // partitions and four-way reduction as the workgroup verifier.
-template <int Width, int Columns>
-__device__ __forceinline__ void gdn_wave_columns(const H *weight, const uint4 *groupsInput, Row *rows, float *out, int panel) {
-  constexpr int groups = D / 32, parts = 64 / Columns;
+template <int Width, int Columns, int K = D>
+__device__ __forceinline__ void gdn_wave_columns(const H *weight, const uint4 *groupsInput, Row *rows,
+                                                  float *out, int panel) {
+  constexpr int groups = K / 32, parts = 64 / Columns;
   int col = panel * Columns + lane() % Columns;
   auto base = dense_bytes(weight) + size_t(col / 64) * groups * 1152;
   float acc[Width] = {};
