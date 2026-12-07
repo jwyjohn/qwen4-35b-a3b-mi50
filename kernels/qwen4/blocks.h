@@ -820,9 +820,9 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
         prepare_dense<D>(r, r->panelInput, n, f, e);
 #if QWEN4_VERIFY_ROWS == 2
       if (dense_w4(l.w[GQKV])) {
-        // QKV and Z each have 256 panels. Separate their final 16 panels from the gates.
-        dense_short<2, 32, false, false, 16>(dense_bytes(l.w[GQKV]), r, r->a, D, 8192, n, 0);
-        dense_short<2, 16, false, false, 32>(dense_bytes(l.w[GZ]), r, r->b, D, 4096, n, 0);
+        // QKV and Z each have 128 panels. Place their final eight panels on separate workgroups.
+        dense_short<2, 64, false, false, 8>(dense_bytes(l.w[GQKV]), r, r->a, D, 8192, n, 0);
+        dense_short<2, 32, false, false, 24, 2>(dense_bytes(l.w[GZ]), r, r->b, D, 4096, n, 0);
       } else
 #elif QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
       if (dense_w4(l.w[GQKV]))
@@ -847,7 +847,7 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
         for (int job = wave(); job < (n / 64) * 64; job += waves())
           pack_gdn_head<true>(l, run, conv, (job / 64) * 64, job % 64);
       } else {
-        pack_gdn_convolution<ProjectionReady>(l, run, conv);
+        pack_gdn_convolution<ProjectionReady, Pause>(l, run, conv);
       }
     }
     else

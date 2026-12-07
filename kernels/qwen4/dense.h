@@ -150,7 +150,8 @@ __device__ __forceinline__ float scaled_half(float value, float scale) {
 }
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
-template <int Width, int Columns, bool Listed = false, bool Greedy = false, int GroupOffset = 0>
+template <int Width, int Columns, bool Listed = false, bool Greedy = false, int GroupOffset = 0,
+          int LocalParts = Columns == 64 ? 2 : 1>
 __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
                                         const int *selected = nullptr) {
   // A verifier block has up to eight rows. One lane tracks one vocabulary column per row.
@@ -161,8 +162,8 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
   const int groups = k / 32, tiles = m / Columns;
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
   auto partial = reinterpret_cast<float(*)[Width][Columns]>(workgroup_scratch());
-  constexpr int localParts = Columns == 64 ? 2 : 1;
-  constexpr bool stageInputs = localParts == 2 || (Greedy && Width != 2);
+  constexpr int waveParts = 64 / Columns;
+  constexpr bool stageInputs = LocalParts == 2 || (Greedy && Width != 2);
   auto inputGroups = reinterpret_cast<uint4 *>(workgroup_scratch() + 4 * Width * Columns);
   if constexpr (stageInputs) {
     // Every vocabulary panel uses the same activations. Store both vectors
@@ -184,13 +185,14 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
     // Listed vocabulary panels contain consecutive rows. The output stays compact.
     const int weightColumn = Listed ? draftPanelSize * selected[c / draftPanelSize] + c % draftPanelSize : c;
     const uint8_t *panel = w + size_t(weightColumn / 64) * groups * 1152;
-    // A full wave covers a 64-column panel. Keep both original K stripes
-    // in separate accumulators so every score uses the same reduction tree.
-    float acc[localParts][Width] = {};
-    for (int firstGroup = part * localParts; firstGroup < groups; firstGroup += Parts * localParts) {
+    // A wider panel keeps the original K stripes in separate accumulators.
+    // Combine the far stripes first to preserve the wave reduction order.
+    float acc[LocalParts][Width] = {};
+    int startGroup = (part / waveParts) * LocalParts * waveParts + part % waveParts;
+    for (int firstGroup = startGroup; firstGroup < groups; firstGroup += Parts * LocalParts) {
 #pragma unroll
-      for (int neighbor = 0; neighbor < localParts; neighbor++) {
-        int g = firstGroup + neighbor;
+      for (int neighbor = 0; neighbor < LocalParts; neighbor++) {
+        int g = firstGroup + neighbor * waveParts;
         const auto *p = panel + g * 1152;
         uint4 wt = reinterpret_cast<const uint4 *>(p + 128)[c % 64];
         uint32_t words[4] = {wt.x, wt.y, wt.z, wt.w};
@@ -217,7 +219,7 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
 #pragma unroll
     for (int t = 0; t < Width; t++) {
       float v = acc[0][t];
-      if constexpr (localParts == 2)
+      if constexpr (LocalParts == 2)
         v += acc[1][t];
 #pragma unroll
       for (int shift = 32; shift >= Columns; shift /= 2)

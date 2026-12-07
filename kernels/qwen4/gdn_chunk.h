@@ -34,7 +34,7 @@ template <bool Projected> __device__ __forceinline__ void gdn_factors(Run run) {
     for (int task = lid / 64; task < 32; task += 8) {
       int side = task % 4;
       int channelHead = side == 0 ? head : side == 1 ? head + 16 : 32 + 2 * head + side - 2;
-      pack_gdn_head<true>(layer, run, history, chunk * length + task / 4 * 4, channelHead);
+      pack_gdn_head<true, false, true>(layer, run, history, chunk * length + task / 4 * 4, channelHead);
     }
     if (lid < 2 * length) {
       int t = chunk * length + lid / 2, v = lid % 2, h = head * 2 + v;

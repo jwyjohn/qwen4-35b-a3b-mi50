@@ -17,7 +17,7 @@ __device__ float gdn_decay(const Layer &layer, float input, int head) {
   return expf(-expf(__half2float(layer.w[GALOG][head])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
 }
 // A wave keeps a four-position convolution window for one head.
-template <bool Projected, bool InTile = false>
+template <bool Projected, bool InTile = false, bool Chunked = false>
 __device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, const H *history, int t0, int head,
                                               const H *tile = nullptr, int first = 0) {
   constexpr int Steps = 4;
@@ -70,7 +70,9 @@ __device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, cons
 #pragma unroll
       for (int half = 0; half < 2; half++) {
         int j = 64 * half + lane();
-        dst[(j % 16) * 8 + j / 16] = pair[half] * scale;
+        // Each recurrent lane loads four consecutive FP32 keys at a time.
+        int slot = Chunked ? (j % 16) * 8 + j / 16 : 64 * half + (j % 16) * 4 + lane() / 16;
+        dst[slot] = pair[half] * scale;
       }
     } else {
       int valueHead = head - 32;
@@ -81,10 +83,10 @@ __device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, cons
     }
   }
 }
-template <bool Projected>
+template <bool Projected, bool Chunked>
 __device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, const H *history) {
   for (int task = wave(); task < ((run.count + 3) / 4) * 64; task += waves())
-    pack_gdn_head<Projected>(layer, run, history, task / 64 * 4, task % 64);
+    pack_gdn_head<Projected, false, Chunked>(layer, run, history, task / 64 * 4, task % 64);
 }
 
 // A wave convolves one head at one position. Normalize its query or key
@@ -150,17 +152,23 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
     for (int j = 0; j < keys; j++)
       st[c][j] = __half2float(reinterpret_cast<const H *>(&packed)[j]);
   }
+  // Packed Q, K, and V live in VRAM. A global pointer lets gfx906 use
+  // global loads and stores for these rows inside the sequential loop.
+  using GlobalBlock = GDNBlock __attribute__((address_space(1)));
+  using Float4 = float __attribute__((ext_vector_type(4)));
+  using Global4 = const Float4 __attribute__((address_space(1)));
+  auto blocks = reinterpret_cast<GlobalBlock *>(uintptr_t(run.scores)) + size_t(h / 2) * run.count;
   for (int t = 0; t < run.count; t++) {
     Row &r = run.r[t];
-    auto &b = reinterpret_cast<GDNBlock *>(run.scores)[(h / 2) * run.count + t];
+    auto &b = blocks[t];
     const float *q = r.gu + (h / 2) * 128, *k = q + 2048;
     float kv[keys], qv[keys];
     if constexpr (Packed) {
       auto destQ = reinterpret_cast<float4 *>(qv), destK = reinterpret_cast<float4 *>(kv);
 #pragma unroll
       for (int j = 0; j < 2; j++) {
-        destQ[j] = reinterpret_cast<const float4 *>(b.q + sub * 8)[j];
-        destK[j] = reinterpret_cast<const float4 *>(b.k + sub * 8)[j];
+        destQ[j] = __builtin_bit_cast(float4, reinterpret_cast<Global4 *>(b.q)[j * 16 + sub]);
+        destK[j] = __builtin_bit_cast(float4, reinterpret_cast<Global4 *>(b.k)[j * 16 + sub]);
       }
     } else {
 #pragma unroll
