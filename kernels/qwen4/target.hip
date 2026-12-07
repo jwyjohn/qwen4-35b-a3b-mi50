@@ -28,7 +28,7 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
 // A long prefill span resumes at a QSA output and ends at the next QSA selection.
 // The short target completes every layer in one dispatch.
 template <bool Span, bool ChunkGDN = false, bool ProjectGDN = false>
-__device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
+__device__ __forceinline__ void forward_layers(Run &run, bool resume = false, const int *firstRowMap = nullptr) {
   Row *r = run.r;
   uint32_t epoch = initial_epoch(run.barrier);
   if (run.first == 0 && !resume) {
@@ -52,6 +52,18 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
     if (ProjectGDN && resume && i == run.first && i % 4 != 3) {
+      if (i == 0 && firstRowMap) {
+        // Restore token order before convolution. GDN then reuses scores for state.
+        constexpr int outputs = 8192 + 4096, vectors = outputs / 8;
+        auto compact = reinterpret_cast<const uint4 *>(reinterpret_cast<const H *>(run.scores) +
+                                                       (outputs + firstRowMap[0]) * D);
+        const int *index = firstRowMap + 1 + run.count;
+        for (int j = tid(); j < run.count * vectors; j += nt()) {
+          int t = j / vectors, ch = j % vectors;
+          reinterpret_cast<uint4 *>(r[t].projectedGDN)[ch] = compact[index[t] * vectors + ch];
+        }
+        sync(run.barrier, epoch);
+      }
       gdn<false, ChunkGDN, true>(layer, run, i, epoch);
     } else if (ChunkGDN && resume && i == run.first && i % 4 != 3) {
       if (dense_w4(layer.w[GQKV]) && run.count >= 256)
@@ -95,7 +107,7 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
           sync(run.barrier, epoch);
           gdn<ChunkGDN, false, true>(layer, run, i, epoch);
         } else if constexpr (ProjectGDN) {
-          stage_gdn_projection(layer, run);
+          stage_gdn_projection(layer, run, i == 0 ? firstRowMap : nullptr);
           return;
         } else {
           gdn<ChunkGDN>(layer, run, i, epoch);
@@ -144,13 +156,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run)
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_project_w4(Run run) {
   project_w4_input(run.target->layers[run.first], run);
 }
-extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_begin(Run run) {
-  forward_layers<true, false, true>(run);
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_begin(Run run, const int *firstRowMap) {
+  forward_layers<true, false, true>(run, false, firstRowMap);
 }
-extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_resume(Run run) {
-  forward_layers<true, false, true>(run, true);
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_resume(Run run, const int *firstRowMap) {
+  forward_layers<true, false, true>(run, true, firstRowMap);
 }
-extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projected_chunk_resume(Run run) {
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projected_chunk_resume(Run run, const int *) {
   if (run.first % 4 != 3) {
     // Every chunk has finished reading the previous history before this dispatch.
     auto history = run.cache->conv + (run.first - run.first / 4) * 3 * 8192;

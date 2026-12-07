@@ -272,7 +272,7 @@ func (e *Engine) prefill(prompt []int32, start int, spec bool, res *model.Result
 		if spec {
 			auxFrom = min(n, max(0, len(prompt)-2048-start))
 		}
-		if err = e.targetStaged(n, score, history, e.promptSlots[slot], auxFrom); err != nil {
+		if err = e.targetStaged(prompt[start:next], score, history, e.promptSlots[slot], auxFrom); err != nil {
 			return err
 		}
 		if auxFrom < n {

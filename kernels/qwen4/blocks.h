@@ -672,7 +672,7 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
 }
 // The FP16 GEMM consumes column-major [output, input] weights and one
 // compact activation column per token. Both operands fit in the QSA score buffer.
-__device__ __noinline__ void stage_gdn_projection(const Layer &layer, Run &run) {
+__device__ __noinline__ void stage_gdn_projection(const Layer &layer, Run &run, const int *firstRowMap) {
   constexpr int qkv = 8192, outputs = qkv + 4096;
   auto tile = reinterpret_cast<H (*)[33]>(workgroup_scratch());
   auto weights = reinterpret_cast<H *>(run.scores);
@@ -695,8 +695,12 @@ __device__ __noinline__ void stage_gdn_projection(const Layer &layer, Run &run) 
     __syncthreads();
   }
   auto compact = reinterpret_cast<uint4 *>(weights + outputs * D);
-  for (int i = tid(); i < (D / 8) * run.count; i += nt())
-    compact[i] = reinterpret_cast<const uint4 *>(run.r[i / (D / 8)].panelInput)[i % (D / 8)];
+  int count = firstRowMap ? firstRowMap[0] : run.count;
+  for (int i = tid(); i < (D / 8) * count; i += nt()) {
+    int t = i / (D / 8);
+    int source = firstRowMap ? firstRowMap[1 + t] : t;
+    compact[i] = reinterpret_cast<const uint4 *>(run.r[source].panelInput)[i % (D / 8)];
+  }
   small_projection<D, 32>(layer.w[GA], run.r->panelInput, run.r->alpha, run.count);
   small_projection<D, 32>(layer.w[GB], run.r->panelInput, run.r->beta, run.count);
 }

@@ -662,9 +662,10 @@ func (e *Engine) target(ids []int32, logits int, anchorStaged bool) error {
 			return err
 		}
 	}
-	return e.targetStaged(len(ids), logits, h, slot, 0)
+	return e.targetStaged(ids, logits, h, slot, 0)
 }
-func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom int) error {
+func (e *Engine) targetStaged(ids []int32, logits int, h History, slot promptSlot, auxFrom int) error {
+	n := len(ids)
 	if n < 1 || n > e.tile || logits < 0 || logits > min(n, 8) || auxFrom < 0 || auxFrom > n || e.Position+n > int(e.args.Capacity) {
 		return fmt.Errorf("target tile out of bounds at %d (%d rows, %d logits)", e.Position, n, logits)
 	}
@@ -690,7 +691,7 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom
 		kernel = e.verify[n]
 	}
 	if n >= 512 {
-		err = e.prefillSpans(arg)
+		err = e.prefillSpans(arg, ids)
 	} else {
 		err = dispatch(e.GPU, kernel, e.targetGroups, &arg)
 	}
@@ -778,18 +779,18 @@ func (e *Engine) prefillChunks(arg runArgs) error {
 
 // Keep the three GDN layers, projections, MoE, and residuals in one span.
 // Hand off only the selected KV reads to the independent sparse-attention grid.
-func (e *Engine) prefillSpans(arg runArgs) error {
+func (e *Engine) prefillSpans(arg runArgs, ids []int32) error {
 	if e.chunkedGDN && arg.Count >= 1024 && arg.Count%32 == 0 &&
 		uint64(arg.Count)*e.gdnInputBytes <= 256*uint64(arg.Stride)*4 {
 		if e.chunks.projectedResident >= e.targetGroups && e.canProjectGDN(arg) {
-			return e.prefillProjections(arg)
+			return e.prefillProjections(arg, ids)
 		}
 		if e.Model.Version != 2 {
 			return e.prefillChunks(arg)
 		}
 	}
 	if !e.chunkedGDN && !e.FusedPrefill && e.canProjectGDN(arg) {
-		return e.prefillProjections(arg)
+		return e.prefillProjections(arg, ids)
 	}
 	// Submit copies each argument block and orders GPU writes before the next
 	// dispatch. The host consumes the tile only after the final span.
