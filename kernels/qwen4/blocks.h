@@ -114,7 +114,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
       hi += v.a[p * 256 + j + 1];
     }
     float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
-    if (n <= 8)
+    if (n <= 8 || n >= 1024)
       reinterpret_cast<uint32_t *>(v.mix)[j / 2] = halfPair(x, y);
     else
       v.panelInput[j / 2] = halfPair(x, y);
@@ -130,6 +130,12 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
       verifier_control_up<4>(l.w[base + 2], r, n);
     else
       verifier_control_up<8>(l.w[base + 2], r, n);
+    sync(f, e);
+    return;
+  }
+  if (n >= 1024) {
+    large_panel<3, 8, 4, 1, true>(l.w[base + 2], reinterpret_cast<const uint32_t *>(r->mix), r->x, 256, 4 * D,
+                                  n, r);
     sync(f, e);
     return;
   }

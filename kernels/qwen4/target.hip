@@ -16,6 +16,7 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
     out[3] = sizeof(Run);
     out[4] = Fields;
     out[5] = sizeof(VerifyRow);
+    out[6] = 16 * sizeof(GDNBlock);
   }
 }
 

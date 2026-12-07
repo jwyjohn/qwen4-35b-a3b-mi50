@@ -20,18 +20,24 @@ type runArgs struct {
 	Target, Cache, Rows, Barrier, Embedding, PLE, Logits, Scores, Selected, Ticks, Verify, Winners, Routes uint64
 	Start, Count, Capacity, Stride, First, End, LogitFrom                                                  int32
 }
+type residentKernels struct {
+	forward, prefillSpan, contextKV, propose *kfd.Kernel
+	verify                                   [9]*kfd.Kernel
+}
+
 type GPU struct {
+	residentKernels
+	gws                               residentKernels
 	d                                 *kfd.Device
 	q                                 *kfd.Queue
 	done                              *kfd.Signal
 	bandwidth, peak, rollback, repack *kfd.Kernel
 	fp16Panel                         *kfd.Kernel
-	forward, blit, geometry           *kfd.Kernel
-	contextKV, propose                *kfd.Kernel
-	prefillSpan, sparsePrefill        *kfd.Kernel
-	verify, verifyGWS                 [9]*kfd.Kernel
+	blit, geometry                    *kfd.Kernel
+	sparsePrefill                     *kfd.Kernel
 	initGWS                           *kfd.Kernel
 	hardwareVerifier                  bool
+	gdnInputBytes                     uint64
 	shape                             [6]uint64
 	groups, targetGroups, draftGroups uint32
 }
@@ -46,7 +52,7 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, out := range map[string]**kfd.Kernel{"qwen4_gws_init": &g.initGWS, "qwen4_forward": &g.forward, "qwen4_prefill_span": &g.prefillSpan, "qwen4_sparse_prefill": &g.sparsePrefill, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
+	for name, out := range map[string]**kfd.Kernel{"qwen4_gws_init": &g.initGWS, "qwen4_sparse_prefill": &g.sparsePrefill, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak} {
 		*out, err = p.KernelWithScratch(name)
 		if err != nil {
 			return nil, err
@@ -61,6 +67,22 @@ func OpenGPU() (*GPU, error) {
 		}
 		return g.groups
 	}
+	loadResident := func(program *kfd.Program, entries *residentKernels) error {
+		for name, dest := range map[string]**kfd.Kernel{
+			"qwen4_forward": &entries.forward, "qwen4_prefill_span": &entries.prefillSpan,
+			"qwen4_draft_context": &entries.contextKV, "qwen4_draft_propose": &entries.propose,
+		} {
+			k, err := program.KernelWithScratch(name)
+			if err != nil {
+				return err
+			}
+			*dest = k
+		}
+		return nil
+	}
+	if err := loadResident(p, &g.residentKernels); err != nil {
+		return nil, err
+	}
 	g.targetGroups = min(residentGroups(g.forward), residentGroups(g.prefillSpan))
 	g.draftGroups = min(residentGroups(g.contextKV), residentGroups(g.propose))
 	b, err := d.LoadCodeObject(kernels.Blit)
@@ -72,6 +94,18 @@ func OpenGPU() (*GPU, error) {
 		return nil, err
 	}
 	scratch := max(g.forward.PrivateSize, g.prefillSpan.PrivateSize, g.sparsePrefill.PrivateSize, g.geometry.PrivateSize, g.blit.PrivateSize, g.contextKV.PrivateSize, g.propose.PrivateSize)
+	if d.Props["num_gws"] != 0 {
+		program, err := d.LoadCodeObject(kernels.Qwen4GWS)
+		if err != nil {
+			return nil, err
+		}
+		if err := loadResident(program, &g.gws); err != nil {
+			return nil, err
+		}
+		g.targetGroups = min(g.targetGroups, residentGroups(g.gws.forward), residentGroups(g.gws.prefillSpan))
+		g.draftGroups = min(g.draftGroups, residentGroups(g.gws.contextKV), residentGroups(g.gws.propose))
+		scratch = max(scratch, g.gws.forward.PrivateSize, g.gws.prefillSpan.PrivateSize, g.gws.contextKV.PrivateSize, g.gws.propose.PrivateSize)
+	}
 	for _, variant := range []struct {
 		width int
 		code  []byte
@@ -91,7 +125,7 @@ func OpenGPU() (*GPU, error) {
 			return nil, fmt.Errorf("load %d-row entry: %w", width, err)
 		}
 		if variant.gws {
-			g.verifyGWS[width] = kernel
+			g.gws.verify[width] = kernel
 		} else {
 			g.verify[width] = kernel
 		}
@@ -114,7 +148,8 @@ func OpenGPU() (*GPU, error) {
 	for i := range g.shape {
 		g.shape[i] = binary.LittleEndian.Uint64(sizes.Bytes()[8*i:])
 	}
-	if g.shape[3] != uint64(unsafe.Sizeof(runArgs{})) || g.shape[0] < 4*8192 || g.shape[4] != uint64(len(strings.Split(strings.TrimSpace(kernels.Qwen4LayerFields), "\n"))) {
+	g.gdnInputBytes = binary.LittleEndian.Uint64(sizes.Bytes()[48:])
+	if g.gdnInputBytes == 0 || g.shape[3] != uint64(unsafe.Sizeof(runArgs{})) || g.shape[0] < 4*8192 || g.shape[4] != uint64(len(strings.Split(strings.TrimSpace(kernels.Qwen4LayerFields), "\n"))) {
 		return nil, fmt.Errorf("Go/HIP ABI mismatch: %v", g.shape)
 	}
 	return g, nil
@@ -332,7 +367,7 @@ func (e *Engine) descriptor(words []uint64) (uint64, error) {
 	return b.VA, nil
 }
 func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
-	if tile < 8 || tile > 2048 || capacity < tile || capacity > MaxContext {
+	if tile < 8 || tile > 4096 || capacity < tile || capacity > MaxContext {
 		return nil, fmt.Errorf("invalid tile or context capacity")
 	}
 	p, err := ReadPack(dir)
@@ -403,7 +438,13 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	e.args.PLE = e.ple.VA
 	e.deviceLogits = alloc(uint64(8*Vocab*4), kfd.VRAM)
 	e.args.Logits = e.deviceLogits.VA
-	e.args.Scores = alloc(uint64(min(tile, 256)*stride*4), kfd.VRAM).VA
+	// The GDN convolution and QSA index use this allocation at different times.
+	scoreRows := min(tile, 256)
+	if tile >= 128 {
+		gdnFloats := tile * int(g.gdnInputBytes) / 4
+		stride = max(stride, (gdnFloats+scoreRows-1)/scoreRows)
+	}
+	e.args.Scores = alloc(uint64(scoreRows*stride*4), kfd.VRAM).VA
 	e.args.Selected = alloc(uint64(tile*512*4), kfd.VRAM).VA
 	if profile := os.Getenv("QWEN4_PROFILE"); profile != "" {
 		e.traceAll = profile == "all"
@@ -469,13 +510,18 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	if err = e.initDraft(); err != nil {
 		return nil, err
 	}
-	if g.verifyGWS[2] != nil {
+	if g.gws.verify[2] != nil {
 		if first, allocErr := g.q.AllocateGWS(); allocErr == nil && first == 0 {
 			limit := g.targetGroups - 1
 			if err = dispatch(g, g.initGWS, 1, &limit); err != nil {
 				return nil, fmt.Errorf("initialize verifier barrier: %w", err)
 			}
-			g.verify = g.verifyGWS
+			// The counter is initialized for the target grid. A different draft
+			// grid continues to use its independent software barrier.
+			if g.draftGroups != g.targetGroups {
+				g.gws.propose, g.gws.contextKV = g.propose, g.contextKV
+			}
+			g.residentKernels = g.gws
 			g.hardwareVerifier = true
 		}
 	}

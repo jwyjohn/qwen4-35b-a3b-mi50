@@ -162,34 +162,40 @@ __device__ __forceinline__ void stage_panel_vector(uint32_t (*tile)[Columns], in
 
 // Each lane updates eight rows and eight channels. Fetch the next K stripe
 // before consuming the current stripe in LDS.
-template <int Shift, int ColumnStripe = 8, int RowStripe = 8>
+template <int Shift, int ColumnStripe = 8, int RowStripe = 8, int Splits = 1, bool MixControls = false>
 __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, float *out, int kdim, int m,
-                                         int rows) {
+                                         int rows, Row *controls = nullptr) {
+  static_assert(!MixControls || (ColumnStripe == 8 && RowStripe == 4 && Splits == 1));
   auto weights = reinterpret_cast<uint32_t (*)[128]>(workgroup_scratch());
   auto inputs = weights + 16;
   int lid = threadIdx.x, col = lid % 16 * ColumnStripe, rowBase = lid / 16 * RowStripe;
-  for (int job = blockIdx.x; job < (m / 128) * ((rows + 127) / 128); job += gridDim.x) {
-    int c0 = job % (m / 128) * 128, t0 = job / (m / 128) * 128;
+  for (int job = blockIdx.x; job < Splits * (m / 128) * ((rows + 127) / 128); job += gridDim.x) {
+    int tile = job / Splits, k0 = (job % Splits) * (kdim / Splits);
+    int c0 = tile % (m / 128) * (MixControls ? 32 : 128), t0 = tile / (m / 128) * 128;
     constexpr int physical = 1 << Shift;
     int sourceCol = (lid / (4 * physical)) * physical + lid % physical, sourceGroup = lid / physical % 4;
-    auto w0 = fp16_panel(w, c0 + sourceCol, kdim, Shift) + sourceGroup * physical;
+    // Interleave the four residual streams in LDS. Two adjacent outputs then belong to one lane.
+    int channel = MixControls ? sourceCol % 32 + (sourceCol / 32) * D : sourceCol;
+    int slot = MixControls ? (sourceCol % 32 / 2) * 8 + sourceCol % 2 + sourceCol / 32 * 2 : sourceCol;
+    auto w0 = fp16_panel(w, c0 + channel, kdim, Shift) + (sourceGroup + k0 / 8) * physical;
     // Duplicated tail rows supply a valid source address. Only valid rows are written.
-    auto x0 = reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4, rows - 1))) + lid % 4;
-    auto x1 = reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4 + 64, rows - 1))) + lid % 4;
-    uint4 wl = w0[0], wh = w0[8 * kdim], xl = x0[0], xh = x1[0];
+    auto x0 = reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4, rows - 1))) + lid % 4 + k0 / 8;
+    auto x1 =
+        reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4 + 64, rows - 1))) + lid % 4 + k0 / 8;
+    uint4 wl = w0[0], wh = w0[(MixControls ? 2 * D / 8 : 8) * kdim], xl = x0[0], xh = x1[0];
     float acc[8][8] = {};
-    for (int start = 0; start < kdim; start += 32) {
-      stage_panel_vector(weights, 4 * sourceGroup, sourceCol, wl);
-      stage_panel_vector(weights, 4 * sourceGroup, sourceCol + 64, wh);
+    for (int start = 0; start < kdim / Splits; start += 32) {
+      stage_panel_vector(weights, 4 * sourceGroup, slot, wl);
+      stage_panel_vector(weights, 4 * sourceGroup, slot + (MixControls ? 4 : 64), wh);
       stage_panel_vector(inputs, 4 * (lid % 4), lid / 4, xl);
       stage_panel_vector(inputs, 4 * (lid % 4), lid / 4 + 64, xh);
       __syncthreads();
-      if (start + 32 < kdim) {
+      if (start + 32 < kdim / Splits) {
         w0 += 4 * physical;
         x0 += 4;
         x1 += 4;
         wl = w0[0];
-        wh = w0[8 * kdim];
+        wh = w0[(MixControls ? 2 * D / 8 : 8) * kdim];
         xl = x0[0];
         xh = x1[0];
         asm volatile("" : : "v"(wl.x), "v"(wh.x), "v"(xl.x), "v"(xh.x));
@@ -210,14 +216,37 @@ __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, floa
       __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 8; i++)
-      if (t0 + rowBase + (i / RowStripe) * 16 * RowStripe + i % RowStripe < rows)
+    for (int i = 0; i < 8; i++) {
+      int t = t0 + rowBase + (i / RowStripe) * 16 * RowStripe + i % RowStripe;
+      if (t >= rows)
+        continue;
+      if constexpr (MixControls) {
+        int j = c0 + (lid % 16) * 2;
+        float x = 0, y = 0;
 #pragma unroll
-        for (int j = 0; j < 8; j += 4)
-          *reinterpret_cast<float4 *>(
-              row(out, t0 + rowBase + (i / RowStripe) * 16 * RowStripe + i % RowStripe) + c0 + col +
-              (j / ColumnStripe) * 16 * ColumnStripe + j % ColumnStripe) =
-              make_float4(fp16(acc[i][j]), fp16(acc[i][j + 1]), fp16(acc[i][j + 2]), fp16(acc[i][j + 3]));
+        for (int stream = 0; stream < 4; stream++) {
+          auto norm =
+              __half22float2(*reinterpret_cast<const __half2 *>(controls[t].controlNorm + stream * D + j));
+          x += norm.x * sig(fp16(acc[i][2 * stream]));
+          y += norm.y * sig(fp16(acc[i][2 * stream + 1]));
+        }
+        x = fp16(x * .25f);
+        y = fp16(y * .25f);
+        *reinterpret_cast<float2 *>(controls[t].x + j) = make_float2(x, y);
+        controls[t].panelInput[j / 2] = halfPair(x, y);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; j += 4) {
+          auto dest = reinterpret_cast<float4 *>(row(out, t) + (job % Splits) * m + c0 + col +
+                                                 (j / ColumnStripe) * 16 * ColumnStripe + j % ColumnStripe);
+          if constexpr (Splits > 1)
+            *dest = make_float4(acc[i][j], acc[i][j + 1], acc[i][j + 2], acc[i][j + 3]);
+          else
+            *dest =
+                make_float4(fp16(acc[i][j]), fp16(acc[i][j + 1]), fp16(acc[i][j + 2]), fp16(acc[i][j + 3]));
+        }
+      }
+    }
   }
 }
 template <int Width, bool Raw = false, bool Cached = false>
@@ -286,7 +315,10 @@ template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
 }
 __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
   verifier_rows(n);
-  if (n >= 64)
+  if (n >= 1024)
+    large_panel<6, 4, 4, wideControlSplits>(w, reinterpret_cast<const uint32_t *>(r->controlNorm), r->a, 8192,
+                                            256, n);
+  else if (n >= 64)
     panel_gemm<64, wideControlSplits>(w, reinterpret_cast<const uint32_t *>(r->controlNorm), r->a, 8192, 256,
                                       n);
   else if (n >= 16)

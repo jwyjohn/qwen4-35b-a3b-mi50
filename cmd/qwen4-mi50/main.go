@@ -34,7 +34,7 @@ func run() error {
 	suite := flag.String("bench", "", "directory with fixed math.json, gpqa.json and long.json input IDs")
 	input := flag.String("ids", "", "JSON array of input token IDs")
 	capacity := flag.Int("context", qwen4.MaxContext, "total input and output capacity")
-	tile := flag.Int("tile", 0, "prefill tile size (default up to 2048 positions at 320K capacity)")
+	tile := flag.Int("tile", 0, "prefill tile size (default up to 4096 positions)")
 	limit := flag.Int("max-tokens", 64, "maximum generated tokens")
 	compare := flag.Int("compare-prefix", 0, "compare this many greedy output tokens with the serial target")
 	serial := flag.Bool("serial", false, "run the target-only reference")
@@ -91,12 +91,7 @@ func run() error {
 	start := time.Now()
 	block := *tile
 	if block == 0 {
-		block = min(1024, *capacity)
-		// Use the measured larger tile when the requested capacity fits the
-		// 320K input plus the 1024-token output reserve.
-		if *capacity <= 327680+1024 {
-			block = min(2048, *capacity)
-		}
+		block = min(4096, *capacity)
 	}
 	e, err := qwen4.New(*dir, *capacity, block, *cache<<20)
 	if err != nil {
