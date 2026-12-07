@@ -38,7 +38,10 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
         ch = feature % 64;
       }
       const uint8_t *src = base + (panel * (K / 32) + block + group) * 1152;
-      uint4 pack = reinterpret_cast<const uint4 *>(src + 128)[ch];
+      // Weight codes reside in VRAM. Keep their reads off the LDS wait counter.
+      using GlobalPack = const uint32_t __attribute__((ext_vector_type(4), address_space(1)));
+      auto codes = reinterpret_cast<GlobalPack *>(uintptr_t(src + 128));
+      uint4 pack = __builtin_bit_cast(uint4, codes[ch]);
       scale[group][lc] = __half2float(__ushort_as_half(global_scales(src)[ch]));
       uint32_t words[] = {pack.x, pack.y, pack.z, pack.w};
 #pragma unroll
