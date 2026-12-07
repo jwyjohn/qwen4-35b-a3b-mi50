@@ -43,11 +43,24 @@ __device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float
     for (int t = 0; t < Width; t++)
       activations[t] = reinterpret_cast<const uint4 *>(row(x, t0 + min(t, used - 1)));
     float acc[Width] = {};
-    for (int k = lane() / Cols; k < n / 8; k += shards) {
-      uint4 weight = weights[k * Physical];
+    // Read four consecutive stripes before consuming them. The gfx906
+    // verifier can overlap these HBM requests with independent dot products.
+    constexpr int burst = 4;
+    for (int k = lane() / Cols; k < n / 8; k += shards * burst) {
+      uint4 wt[burst];
 #pragma unroll
-      for (int t = 0; t < Width; t++)
-        acc[t] = packed_dot8(weight, activations[t][k], acc[t]);
+      for (int j = 0; j < burst; j++)
+        wt[j] = weights[(k + j * shards) * Physical];
+#pragma unroll
+      for (int t = 0; t < Width; t++) {
+        uint4 inputs[burst];
+#pragma unroll
+        for (int j = 0; j < burst; j++)
+          inputs[j] = activations[t][k + j * shards];
+#pragma unroll
+        for (int j = 0; j < burst; j++)
+          acc[t] = packed_dot8(wt[j], inputs[j], acc[t]);
+      }
     }
 #pragma unroll
     for (int t = 0; t < Width; t++)
@@ -175,6 +188,8 @@ __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *
   if (rows < 16) {
     if (rows == 1)
       short_projection<1>(w, x, out, n, m, rows);
+    else if (rows <= 4)
+      short_projection<4>(w, x, out, n, m, rows);
     else
       short_projection<8>(w, x, out, n, m, rows);
   } else if (m >= 2048 && rows >= 64)

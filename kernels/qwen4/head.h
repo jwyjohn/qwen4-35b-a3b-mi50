@@ -4,8 +4,7 @@ namespace q4 {
 // Read the shared vocabulary matrix once for a target or draft block. Four
 // vocabulary rows share one wave. The greedy path reduces the scores in VRAM.
 template <int Width, bool Greedy>
-__device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f,
-                          uint32_t &e) {
+__device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f, uint32_t &e) {
   constexpr int cols = 4;
   const uint4 *x[Width];
   float best[Width];
@@ -20,12 +19,22 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
     int id = group * cols + lane() % cols;
     const uint4 *weights = fp16_panel(w, id, D, 2);
     float acc[Width] = {};
-#pragma unroll 2
-    for (int k = lane() / cols; k < D / 8; k += 64 / cols) {
-      uint4 wt = weights[k * cols];
+    constexpr int stripes = 64 / cols, burst = 4;
+    for (int k = lane() / cols; k < D / 8; k += stripes * burst) {
+      uint4 wt[burst];
 #pragma unroll
-      for (int t = 0; t < Width; t++)
-        acc[t] = packed_dot8(wt, x[t][k], acc[t]);
+      for (int j = 0; j < burst; j++)
+        wt[j] = weights[(k + j * stripes) * cols];
+#pragma unroll
+      for (int t = 0; t < Width; t++) {
+        uint4 inputs[burst];
+#pragma unroll
+        for (int j = 0; j < burst; j++)
+          inputs[j] = x[t][k + j * stripes];
+#pragma unroll
+        for (int j = 0; j < burst; j++)
+          acc[t] = packed_dot8(wt[j], inputs[j], acc[t]);
+      }
     }
 #pragma unroll
     for (int t = 0; t < Width; t++) {
@@ -94,6 +103,8 @@ __device__ void head_dispatch(const H *w, Row *r, int n, float *logits, int *win
 __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f, uint32_t &e) {
   if (n == 1)
     head_dispatch<1>(w, r, n, logits, winners, f, e);
+  else if (n <= 4)
+    head_dispatch<4>(w, r, n, logits, winners, f, e);
   else if (n == 7)
     head_dispatch<7>(w, r, n, logits, winners, f, e);
   else
