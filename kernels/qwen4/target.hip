@@ -54,7 +54,10 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
     if (ProjectGDN && resume && i == run.first && i % 4 != 3) {
       gdn<false, false, true>(layer, run, i, epoch);
     } else if (ChunkGDN && resume && i == run.first && i % 4 != 3) {
-      gdn<false, true>(layer, run, i, epoch);
+      if (dense_w4(layer.w[GQKV]) && run.count >= 256)
+        gdn<false, true, true>(layer, run, i, epoch);
+      else
+        gdn<false, true>(layer, run, i, epoch);
     } else if (Span && i == run.first && i % 4 == 3) {
       qsa_output(layer, run, i, epoch);
     } else {
@@ -83,7 +86,7 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
         qsa_attention(run, i, epoch);
         qsa_output(layer, run, i, epoch);
       } else {
-        if (Span && !ChunkGDN && dense_w4(layer.w[GQKV]) && (ProjectGDN || run.count >= 256)) {
+        if (Span && dense_w4(layer.w[GQKV]) && (ProjectGDN || run.count >= 256)) {
           prepare_dense<D>(r, r->panelInput, run.count, run.barrier, epoch);
           target_projection<D, 32>(layer.w[GA], r, r->panelInput, r->alpha, run.count);
           target_projection<D, 32>(layer.w[GB], r, r->panelInput, r->beta, run.count);
@@ -91,7 +94,7 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
             return;
           project_w4_input(layer, run);
           sync(run.barrier, epoch);
-          gdn<false, false, true>(layer, run, i, epoch);
+          gdn<ChunkGDN, false, true>(layer, run, i, epoch);
         } else if constexpr (ProjectGDN) {
           stage_gdn_projection(layer, run);
           return;
