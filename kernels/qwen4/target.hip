@@ -26,7 +26,8 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
 #endif
 // A long prefill span resumes at a QSA output and ends at the next QSA selection.
 // The short target completes every layer in one dispatch.
-template <bool Span, bool ChunkGDN = false> __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
+template <bool Span, bool ChunkGDN = false, bool ProjectGDN = false>
+__device__ __forceinline__ void forward_layers(Run &run, bool resume = false, H *projectionInput = nullptr) {
   Row *r = run.r;
   uint32_t epoch = initial_epoch(run.barrier);
   if (run.first == 0 && !resume) {
@@ -49,7 +50,9 @@ template <bool Span, bool ChunkGDN = false> __device__ __forceinline__ void forw
   bool updateOnEntry = false;
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
-    if (ChunkGDN && resume && i == run.first && i % 4 != 3) {
+    if (ProjectGDN && resume && i == run.first && i % 4 != 3) {
+      gdn<false, false, true>(layer, run, i, epoch);
+    } else if (ChunkGDN && resume && i == run.first && i % 4 != 3) {
       gdn<false, true>(layer, run, i, epoch);
     } else if (Span && i == run.first && i % 4 == 3) {
       qsa_output(layer, run, i, epoch);
@@ -79,6 +82,10 @@ template <bool Span, bool ChunkGDN = false> __device__ __forceinline__ void forw
         qsa_attention(run, i, epoch);
         qsa_output(layer, run, i, epoch);
       } else {
+        if constexpr (ProjectGDN) {
+          stage_gdn_projection(layer, run, projectionInput);
+          return;
+        }
         gdn<ChunkGDN>(layer, run, i, epoch);
         if constexpr (ChunkGDN)
           return;
@@ -123,6 +130,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run)
 #ifdef QWEN4_GWS
 // The first span embeds the input. Later spans resume after state propagation
 // or sparse attention. Both entries use the target megakernel's resident grid.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_begin(Run run, H *input) {
+  forward_layers<true, false, true>(run, false, input);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_resume(Run run, H *input) {
+  forward_layers<true, false, true>(run, true, input);
+}
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_chunk_begin(Run run) {
   forward_layers<true, true>(run);
 }

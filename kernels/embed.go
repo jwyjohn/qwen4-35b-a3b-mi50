@@ -19,6 +19,9 @@ var Qwen4 []byte
 //go:embed qwen4/target_gws.co
 var Qwen4GWS []byte
 
+//go:embed qwen4/gdn_projection.co
+var Qwen4Projection []byte
+
 //go:embed qwen4/verify2.co
 var Qwen4Verify2 []byte
 

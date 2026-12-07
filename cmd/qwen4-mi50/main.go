@@ -35,6 +35,7 @@ func run() error {
 	input := flag.String("ids", "", "JSON array of input token IDs")
 	capacity := flag.Int("context", qwen4.MaxContext, "total input and output capacity")
 	tile := flag.Int("tile", 0, "prefill tile size (default up to 7168 positions)")
+	fusedPrefill := flag.Bool("gdn-fused", false, "keep GDN input projections in the long prefill megakernel")
 	chunkedGDN := flag.Bool("gdn-chunk32", false, "use 32-position GDN blocks in long prefill tiles")
 	limit := flag.Int("max-tokens", 64, "maximum generated tokens")
 	compare := flag.Int("compare-prefix", 0, "compare this many greedy output tokens with the serial target")
@@ -99,6 +100,7 @@ func run() error {
 		return err
 	}
 	defer e.Close()
+	e.FusedPrefill = *fusedPrefill
 	if *chunkedGDN {
 		if err := e.EnableChunkedGDN(); err != nil {
 			return err

@@ -30,11 +30,17 @@ type chunkKernels struct {
 	begin, resume, factors, propagate *kfd.Kernel
 }
 
+type projectionKernels struct {
+	begin, resume, gemm *kfd.Kernel
+	resident            uint32
+}
+
 type GPU struct {
 	residentKernels
 	gws                               residentKernels
 	chunks                            chunkKernels
 	chunkResident                     uint32
+	projection                        projectionKernels
 	d                                 *kfd.Device
 	q                                 *kfd.Queue
 	done                              *kfd.Signal
@@ -110,6 +116,7 @@ func OpenGPU() (*GPU, error) {
 			return nil, err
 		}
 		for name, out := range map[string]**kfd.Kernel{
+			"qwen4_projection_begin": &g.projection.begin, "qwen4_projection_resume": &g.projection.resume,
 			"qwen4_chunk_begin": &g.chunks.begin, "qwen4_chunk_resume": &g.chunks.resume,
 			"qwen4_gdn_factors": &g.chunks.factors, "qwen4_gdn_propagate": &g.chunks.propagate,
 		} {
@@ -119,6 +126,19 @@ func OpenGPU() (*GPU, error) {
 			}
 			scratch = max(scratch, (*out).PrivateSize)
 		}
+		gemm, err := d.LoadCodeObject(kernels.Qwen4Projection)
+		if err != nil {
+			return nil, err
+		}
+		g.projection.gemm, err = gemm.KernelWithScratch("qwen4_projection_128")
+		if err != nil {
+			return nil, err
+		}
+		if g.projection.gemm.KernargSize != uint32(unsafe.Sizeof(projectionGEMMArgs{})) {
+			return nil, fmt.Errorf("GDN GEMM ABI mismatch: kernel %d, host %d", g.projection.gemm.KernargSize, unsafe.Sizeof(projectionGEMMArgs{}))
+		}
+		scratch = max(scratch, g.projection.gemm.PrivateSize)
+		g.projection.resident = min(residentGroups(g.projection.begin), residentGroups(g.projection.resume))
 		g.chunkResident = min(residentGroups(g.chunks.begin), residentGroups(g.chunks.resume))
 		g.targetGroups = min(g.targetGroups, residentGroups(g.gws.forward), residentGroups(g.gws.prefillSpan))
 		g.draftGroups = min(g.draftGroups, residentGroups(g.gws.contextKV), residentGroups(g.gws.propose))
@@ -198,6 +218,8 @@ func (g *GPU) copy(src, dst, size uint64) error {
 type promptSlot struct{ embedding, engram *kfd.Buffer }
 
 type Engine struct {
+	// FusedPrefill keeps the dense GDN projections inside the target span.
+	FusedPrefill                            bool
 	chunkedGDN                              bool
 	promptSlots                             [2]promptSlot
 	deviceTrace, deviceRoutes, deviceLogits *kfd.Buffer
@@ -701,6 +723,9 @@ func (e *Engine) prefillSpans(arg runArgs) error {
 	if e.chunkedGDN && arg.Count >= 1024 && arg.Count%32 == 0 &&
 		uint64(arg.Count)*e.gdnInputBytes <= 256*uint64(arg.Stride)*4 {
 		return e.prefillChunks(arg)
+	}
+	if !e.chunkedGDN && !e.FusedPrefill && e.canProjectGDN(arg) {
+		return e.prefillProjections(arg)
 	}
 	// Submit copies each argument block and orders GPU writes before the next
 	// dispatch. The host consumes the tile only after the final span.

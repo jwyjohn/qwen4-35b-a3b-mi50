@@ -537,7 +537,50 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   }
   sync(f, e);
 }
-template <bool Pause = false, bool Resume = false>
+// The FP16 GEMM consumes column-major [output, input] weights and one
+// compact activation column per token. The verification backup is idle here.
+__device__ __noinline__ void stage_gdn_projection(const Layer &layer, Run &run, H *input) {
+  constexpr int qkv = 8192, outputs = qkv + 4096;
+  auto tile = reinterpret_cast<H (*)[33]>(workgroup_scratch());
+  auto weights = reinterpret_cast<H *>(run.scores);
+  for (int job = blockIdx.x; job < (D / 32) * (outputs / 64); job += gridDim.x) {
+    int k0 = job % (D / 32) * 32, c0 = job / (D / 32) * 64;
+    const auto *panel = reinterpret_cast<const uint4 *>(layer.w[c0 < qkv ? GQKV : GZ]);
+    int panelIndex = (c0 < qkv ? c0 : c0 - qkv) / 64;
+    int channel = threadIdx.x % 64, group = threadIdx.x / 64;
+    uint4 v = panel[((panelIndex * (D / 8) + k0 / 8) + group) * 64 + channel];
+    auto values = reinterpret_cast<const H *>(&v);
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      tile[channel][group * 8 + j] = values[j];
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      int pos = threadIdx.x + 256 * j;
+      weights[(k0 + pos / 64) * outputs + c0 + pos % 64] = tile[pos % 64][pos / 64];
+    }
+    __syncthreads();
+  }
+  auto compact = reinterpret_cast<uint4 *>(input);
+  for (int i = tid(); i < (D / 8) * run.count; i += nt())
+    compact[i] = reinterpret_cast<const uint4 *>(run.r[i / (D / 8)].panelInput)[i % (D / 8)];
+  small_projection<D, 32>(layer.w[GA], run.r->panelInput, run.r->alpha, run.count);
+  small_projection<D, 32>(layer.w[GB], run.r->panelInput, run.r->beta, run.count);
+}
+
+__device__ __noinline__ void unpack_gdn_projection(Run &run) {
+  constexpr int qkv = 8192, outputs = qkv + 4096;
+  auto result = reinterpret_cast<const H *>(run.scores) + outputs * D;
+  for (int i = tid(); i < run.count * (outputs / 4); i += nt()) {
+    int row = i / (outputs / 4), col = i % (outputs / 4) * 4;
+    uint2 packed = *reinterpret_cast<const uint2 *>(result + size_t(row) * outputs + col);
+    auto pairs = reinterpret_cast<const __half2 *>(&packed);
+    float2 x = __half22float2(pairs[0]), y = __half22float2(pairs[1]);
+    float *dst = col < qkv ? run.r[row].a + col : run.r[row].b + col - qkv;
+    *reinterpret_cast<float4 *>(dst) = make_float4(x.x, x.y, y.x, y.y);
+  }
+}
+template <bool Pause = false, bool Resume = false, bool ProjectionReady = false>
 __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
   Row *r = run.r;
@@ -548,10 +591,14 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   H *state = run.cache->gdn + size_t(idx) * 32 * 128 * 128;
   bool packed = packed_gdn_input(run);
   if constexpr (!Resume) {
-    linear_panel<D, 8192>(l.w[GQKV], r->panelInput, r->a, n);
-    linear_panel<D, 4096>(l.w[GZ], r->panelInput, r->b, n);
-    small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
-    small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
+    if constexpr (ProjectionReady) {
+      unpack_gdn_projection(run);
+    } else {
+      linear_panel<D, 8192>(l.w[GQKV], r->panelInput, r->a, n);
+      linear_panel<D, 4096>(l.w[GZ], r->panelInput, r->b, n);
+      small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
+      small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
+    }
     sync(f, e);
     mark_stage(run, layer, 0);
     // All original QKV rows remain available until the tile finishes. Process
