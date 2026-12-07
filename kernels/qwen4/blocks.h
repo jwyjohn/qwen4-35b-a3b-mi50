@@ -420,7 +420,7 @@ __device__ void select_verifier_experts(Row &a) {
 // The short verifier reads each group of A8 inputs once for both projections.
 // Keep the four-wave reduction and both FP16 rounding points of dense_short.
 __device__ __noinline__ bool shared_verifier_product(const Layer &l, Row *r) {
-#if QWEN4_VERIFY_ROWS >= 2 && QWEN4_VERIFY_ROWS <= 4
+#if QWEN4_VERIFY_ROWS >= 2 && QWEN4_VERIFY_ROWS <= 8
   if (dense_w4(l.w[SG])) {
     constexpr int rows = QWEN4_VERIFY_ROWS, columns = 4, groups = D / 32;
     const uint8_t *gate = dense_bytes(l.w[SG]), *up = dense_bytes(l.w[SU]);
