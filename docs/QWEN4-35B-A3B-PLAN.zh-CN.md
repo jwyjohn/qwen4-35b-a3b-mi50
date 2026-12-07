@@ -970,7 +970,7 @@ DFlash2 先选出各位置的 16 个候选，再同时计算相邻候选的转�
 | API | 保留 completions、chat、SSE、tokenize、detokenize、logprobs、工具选择和回填、单会话前缀复用、`cache_salt` 隔离及缓存重置。使用 Qwen 的 tokenizer、推理开关和工具协议。 |
 | 精度 | 按第 3 节的方案量化路由专家，采用 INT8 KV。GDN、共享专家及其他敏感模块保留 FP16。验证草稿权重从 BF16 到 FP16 的转换误差。 |
 
-Inkling 的 8K、32K、128K 冷请求历史结果分别为 **2,242 / 125、2,017 / 110、1,452 / 72 tok/s**，每对数字依次为 prefill 和 decode。128K 请求还返回 top-3 logprobs。每行是早期构建的一次测量。Qwen 验收要重新采样。[Inkling 测量与服务合同](../README.zh-CN.md)
+Inkling 的 8K、32K、128K 冷请求历史结果分别为 **2,242 / 125、2,017 / 110、1,452 / 72 tok/s**，每对数字依次为 prefill 和 decode。128K 请求还返回 top-3 logprobs。每行是早期构建的一次测量。Qwen 验收要重新采样。[Inkling 测量与服务合同](../README.inkling.zh-CN.md)
 
 ## 2. 模型和现有实现
 

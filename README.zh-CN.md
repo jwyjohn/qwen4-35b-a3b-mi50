@@ -1,125 +1,65 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+# 在单张 AMD Instinct MI50 上运行 Qwen4-35B-A3B
 
-# inkling-2-mini-mi50
+[English](README.md)
 
-在一张 32 GiB AMD Instinct MI50（gfx906）上运行 Inkling-2-Mini 的单流文本推理服务。静态 Go 程序通过 Linux amdgpu/KFD 驱动直接调度预编译的 HIP megakernel。目标模型使用 W8A8 量化，FP16 DFlash2 草稿模型提出候选 token，再由目标模型验证。Docker 镜像包含服务程序，权重与分词器从宿主机只读挂载。
+**技术报告 · 2026 年 12 月 7 日。** 一张 32 GiB MI50 在一次请求中处理了 327,680 个输入 token，并生成了 1,024 个输出 token。预填充（prefill）达到 **2,134.90 token/s**，解码（decode）达到 **126.36 token/s**。两阶段分别达到各自参考上限的 **37.12%** 和 **30.16%**，均低于 80% 的验收门槛。
 
-发布版支持 **131,328 个 token 的总上下文**，输入和输出共享这个额度。若输入为 131,072 个 token，最多还可生成 256 个。HTTP 接口支持文本补全、流式对话、工具调用和多轮对话前缀缓存。
+## 测试方法和结果
 
-| 冷请求输入长度 | Prefill（token/s） | Decode（token/s） | 贪心解码请求 |
-| ---: | ---: | ---: | --- |
-| 8,192 | 2,242.23 | 124.51 | 输出 152 个 token |
-| 32,768 | 2,017.39 | 110.22 | 输出 150 个 token |
-| 131,072 | 1,452.28 | 72.12 | 输出 130 个 token，并返回 top-3 logprobs |
+测试使用单卡，每次处理一个请求，采用贪心解码。每条请求开始时，已缓存的输入 token 数为零。引擎在模型载入后计时。Prefill 吞吐量等于未缓存的输入 token 数除以 prefill 实耗时间。Decode 吞吐量等于首个输出之后的 token 数除以 decode 实耗时间。首个输出使用 prefill 产生的词表分数。只有成为正式输出的草稿 token 才计入吞吐量。[基准程序](cmd/qwen4-mi50/main.go)
 
-每行都是早期 Go 构建在同一张卡上的单次测量。128K 的计时包含返回 logprobs 的开销。测量口径和原始记录见[评测](#评测)。
+| 请求 | 输入 token | 输出 token | Prefill（token/s） | Decode（token/s） | 草稿接受数 / 验证数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MATH-500 | 76 | 104 | 638.78 | 179.91 | 77 / 133 |
+| GPQA-Diamond | 303 | 256 | 1,288.95 | 182.52 | 175 / 264 |
+| 320K 检索 | 327,680 | 1,024 | 2,134.90 | 126.36 | 580 / 997 |
 
-## 快速开始
+MATH 答案为 `(3, π/2)`，与参考答案一致。GPQA 回答 `C`，参考答案为 `D`。长请求依次取回开头、中间和末尾的标记 `amber`、`cobalt`、`orchid`。GPQA 和长请求均达到各自的输出长度限制。两条短请求的 360 个输出 token ID 均与目标模型逐 token 解码的结果一致。三条请求的 1,384 个输出 token ID 均与上一版一致。每行对应一次请求。MATH 和 GPQA 的答案核对各覆盖一道题。[测试输入生成器](tools/qwen4/bench_inputs.py)
 
-准备好 KFD 模型包后，在仓库根目录执行以下命令。首次制作模型包见[模型权重](#模型权重)。如果已有本地发布归档，可以按[部署文档](docs/INKLING-DEPLOYMENT.md)直接恢复镜像和模型包。
+## 量化和内存
+
+目标模型有 30 层 Gated DeltaNet（GDN）和 10 层 Qwen Sparse Attention（QSA）。每层从 256 个路由专家中选 8 个，另有 1 个共享专家。层号从零开始。
+
+| 组件 | 格式和位置 |
+| --- | --- |
+| 目标模型第 0、6、7、22 层 | 各层的全部投影权重和专家权重在显存中使用 FP16。 |
+| 其余 36 层 | 稠密投影、路由器、共享专家和路由专家使用 W4A8。每 32 个权重共用一个 FP16 尺度。引擎在推理时将激活量化为 INT8。 |
+| 最终残差混合投影和目标输出头 | 在显存中使用 W4A8 G32。DFlash2 共用目标输出头。 |
+| DFlash2 草稿网络 | 五层网络和候选选择器均使用 FP16。 |
+| 运行状态 | GDN 用 FP16 存储递推状态，用 FP32 累加更新。目标模型和草稿模型均用 INT8 存储键和值。 |
+| Engram 和输入嵌入 | 38.148 GiB 的 Engram 表存放在 NVMe 上。主机内存中的行缓存上限为 256 MiB。引擎将所需行的数据送入显存。输入嵌入也按行读取。 |
+
+在 328,704 个总位置的配置下，按权重包统计，常驻显存的权重约占 23.38 GiB。目标模型的键、值、尺度及压缩索引另占 3.429 GiB。运行时还需要递推状态、工作区和队列。实测显存采样峰值为 **28.93 GiB**，主机可用内存最低为 **7.92 GiB**。[权重导出器](tools/qwen4/export.py) · [Engram 读取实现](internal/qwen4/engram.go)
+
+## GPU 执行方式和瓶颈
+
+Go 运行时通过 Linux KFD 提交预编译的 gfx906 HIP 内核。Prefill 每块最多处理 7,168 个输入位置。处理长块时，GDN 稠密投影和稀疏注意力各自使用独立网格。前缀达到 32K 后，QSA 长块将查询和压缩键打包到已有工作区。在 96K 前缀上，打分与选块从 21.09–21.24 ms 降至 17.94–18.11 ms。两种实现选出的 3,670,016 个块 ID 全部一致。[目标模型调度](internal/qwen4/device.go) · [GPU 内核](kernels/qwen4)
+
+DFlash2 提出候选 token。每轮由一个目标 megakernel 验证最多八个位置，其中包括锚点。引擎提交与目标匹配的前缀。若候选不匹配，引擎将目标状态恢复到已接受前缀的末端。长请求共执行 443 轮验证，997 个候选中有 580 个被接受，接受率为 58.2%。[生成和状态管理](internal/qwen4/generate.go) · [验证宽度选择](internal/qwen4/policy.go)
+
+| 320K 阶段 | 实耗时间 | 用时最多的目标模型组件 | 固定参考上限（token/s） | 80% 门槛（token/s） |
+| --- | ---: | --- | ---: | ---: |
+| Prefill | 153.49 s | GDN 43.83 s（28.6%），QSA 39.20 s（25.5%），W4 专家 37.88 s（24.7%） | 5,750.77 | 4,600.62 |
+| Decode | 8.10 s | W4 专家 1.47 s（18.1%），残差混合 1.32 s（16.3%），GDN 1.24 s（15.3%），QSA 1.23 s（15.2%） | 418.91 | 335.13 |
+
+表中的占比以本阶段的实耗时间为分母。Roofline 参考上限来自独立采集并固定的路由、草稿接受轨迹和设备标定。Prefill 应优先优化 GDN 输入投影。它在 GDN 内用时 21.92 s，状态更新用时 13.74 s。Decode 应优先优化 W4 专家验证。比较内核改动时，固定输入和验证宽度。随后启用自适应宽度，复测整条请求。[阶段计数器](tools/qwen4/phase_profile.py) · [Roofline 计算](tools/qwen4/roofline.py)
+
+## 复现测量
+
+实测引擎提交为 `2649256`。提交 `9512a5d` 设置了 HTTP 监听地址。输入和输出共用 328,704 个位置。服务支持流式对话和工具调用。Compose 默认绑定到 `0.0.0.0:16002`。[服务配置](compose.qwen4.yaml)
+
+1. 使用 Linux/amd64、Go 1.27 和一张 32 GiB MI50。给进程授予 KFD 和 GPU render 设备的访问权限。仓库包含已编译的 gfx906 代码对象。
+2. 将导出的权重包放在 `models/qwen4-dense-g32`。若需制作权重包，安装 NumPy，执行 `python3 tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`。传入两个模型快照的目录，并指定一个尚未创建的输出目录。导出的三个二进制文件共占约 63.42 GiB 磁盘空间。[目标模型版本](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) · [草稿模型版本](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7)
+3. 将 `gpqa_diamond.parquet` 和 `math500_test.jsonl` 放在 `data/`。安装 PyArrow 和 tiktoken，用于准备输入。在仓库根目录执行以下命令。将 `gpu_device` 设为测试机上 MI50 的 sysfs 路径。每次测试使用新的结果目录。
 
 ```bash
-# 1. 指向含有 plan.json 和 tensors.bin 的模型包目录。
-export INKLING_MODEL_DIR="${INKLING_MODEL_DIR:-$PWD/models/kfd-channel}"
-test -s "$INKLING_MODEL_DIR/plan.json" && test -s "$INKLING_MODEL_DIR/tensors.bin"
-
-# 2. 构建服务程序和本地 Docker 镜像。
-./build.sh
-docker build -f cmd/inkling-2-mini/Dockerfile -t local/inkling-2-mini:go-mi50 dist
-
-# 3. 给容器配置宿主机的 GPU 设备组，然后启动服务。
-export INKLING_RENDER_GID=$(stat -c %g /dev/kfd)
-export INKLING_VIDEO_GID=$(stat -c %g /dev/dri/card0)
-docker compose up -d
-
-# 4. 等待模型加载，再发送请求。
-curl -fsS --retry 60 --retry-all-errors --retry-delay 2 --max-time 3 \
-  -o /dev/null -w '%{http_code}\n' http://127.0.0.1:16001/health
-curl -fsS http://127.0.0.1:16001/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"thinkingmachines/Inkling-2-Mini","messages":[{"role":"user","content":"What is 13 + 29?"}],"temperature":0,"reasoning_effort":"none","max_tokens":128}'
+./build.sh qwen4-mi50
+python3 tools/qwen4/bench_inputs.py models/qwen4-dense-g32 data models/qwen4-bench
+gpu_device=/sys/class/drm/card1/device
+run_dir=models/qwen4-bench/report-run
+QWEN4_PROFILE=all python3 tools/qwen4/measure.py --output "$run_dir" --device "$gpu_device" -- \
+  ./dist/qwen4-mi50 -model models/qwen4-dense-g32 -context 328704 -bench models/qwen4-bench -compare-prefix 256
+python3 tools/qwen4/phase_profile.py "$run_dir" --case long
 ```
 
-Compose 将宿主机的 `0.0.0.0:16001` 转发到容器的 8000 端口，客户端使用 `http://<主机地址>:16001/v1`。服务接受未经身份验证的请求。如需仅在本机直接运行，在 GPU 和端口空闲时执行 `./dist/inkling-2-mini -model "$INKLING_MODEL_DIR" -listen 127.0.0.1:16001`。
-
-## 环境要求
-
-| 组件 | 要求 |
-| --- | --- |
-| GPU | 一张 32 GiB MI50，gfx906，60 个计算单元 |
-| 宿主机 | Linux/amd64，已加载 amdgpu 驱动，可访问 KFD 的 `/dev/kfd` 和 DRM render 设备 |
-| 容器 | Docker Engine 和 Docker Compose |
-| 构建 | Go 1.27。仓库附带已编译的 gfx906 GPU 代码对象。 |
-| 磁盘 | 安装后的模型包约占 27 GiB。归档和权重转换还需要额外空间。 |
-
-## 模型权重
-
-Go 服务读取导出的 KFD 模型包。离线导出器读取 Hugging Face 快照。发布版使用的目标模型版本是 `c9d028302cd0f035fdf8e7e91f089a4ce94d2195`，草稿模型版本是 `4f9088ea66c21f2b99ed657d1941c306b03e84d2`。[目标模型快照](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/c9d028302cd0f035fdf8e7e91f089a4ce94d2195) · [DFlash2 快照](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2)
-
-| 发布包文件 | 内容 |
-| --- | --- |
-| `tensors.bin` | 已排布的目标模型、草稿模型张量及执行数据，共 28,088,377,696 字节 |
-| `plan.json` | 缓冲区布局、指令流和 GPU 地址重定位信息 |
-| `tokenizer.json`、`tokenizer_config.json` | 词表与分词器配置 |
-| `chat_template.jinja`、`generation_config.json` | 参考对话模板与生成配置 |
-
-从上述快照制作模型包时，请在空闲的 MI50 上运行归档标签中的导出器。转换环境需要支持 gfx906 的 ROCm PyTorch、NumPy 和 safetensors。下载快照后，输出文件系统还需保有 74 GiB 可用空间，其中包括 20 GiB 预留空间。输出目录须为新目录。示例用 Hugging Face CLI 下载快照。[导出器及构建说明](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/docs/INKLING.md#prepare-the-mounted-directory-once)
-
-```bash
-hf download thinkingmachines/Inkling-2-Mini --revision c9d028302cd0f035fdf8e7e91f089a4ce94d2195 --local-dir models/upstream/target
-hf download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 --local-dir models/upstream/draft
-
-work=$(mktemp -d)
-git archive inkling-pre-go-archive-20261130 tools/inkling | tar -x -C "$work"
-planner="$work/tools/inkling"
-cp "$planner/vllm/lib/libinkling.so" "$planner/vllm/lib/libinkling_prefill.so" "$planner/inkling/"
-(cd "$planner/inkling" && sha256sum -c ../release-libraries.sha256)
-python3 "$planner/export.py" --model "$PWD/models/upstream/target" \
-  --draft "$PWD/models/upstream/draft" --out "$PWD/models/kfd-channel"
-```
-
-发布包中 `tensors.bin` 的 SHA-256 为 `0127de05a2ab9ed0c513c1aa23b427524aaa99e7bcf1ec74832951cf6aa9f12f`。归档中也有全部六个文件的校验值。
-
-## 技术路线与理由
-
-- **单 GPU 队列。** 一个 Go worker 管理 KFD 队列，每次处理一条请求。静态可执行文件内嵌 GPU 代码对象。采用上述导出器时，Python 和 ROCm 用户态库仅用于离线转换。
-- **Prefill 和 decode。** 长提示词由紧凑 prefill megakernel 分块处理，每块最多 8,192 个 token。Decode 使用常驻的目标模型 megakernel。DFlash2 每轮最多提出七个候选 token，目标模型完成块验证后，服务才提交输出。贪心解码和采样解码都支持 DFlash2。
-- **单会话前缀缓存。** 引擎按 token ID 和 `cache_salt` 匹配前缀，复用 KV 和卷积状态。客户端在每一轮发送完整历史，保留此前的消息、推理内容、工具调用、工具结果和相关设置。响应中的 `usage.prompt_tokens_details.cached_tokens` 是实际复用的位置数。其他对话可能覆盖已保存的前缀。
-
-## 接口
-
-| 方法与路径 | 用途 |
-| --- | --- |
-| `GET /health`、`GET /ping` | 就绪检查，成功时返回 HTTP 200，响应体为空 |
-| `GET /v1/models` | 查询模型 ID 和 `max_model_len` |
-| `POST /v1/chat/completions` | 文本对话、推理内容、工具调用及可选的 SSE 流式响应 |
-| `POST /v1/completions` | 从文本或 token ID 生成补全 |
-| `POST /tokenize`、`POST /detokenize` | 文本和 token ID 互转 |
-| `POST /reset_prefix_cache` | 清空内存中的前缀缓存 |
-
-**工具调用。** 在 `tools` 中声明函数。`tool_choice` 支持 `auto`、`none`、`required` 或指定函数。当 `finish_reason` 为 `tool_calls` 时，从 `message.tool_calls` 读取调用。流式模式在参数 JSON 完整后通过 `delta.tool_calls` 返回调用及其 `index`。客户端执行函数，将完整的 assistant 消息和带有对应 `tool_call_id` 的 `tool` 结果消息追加到历史，再发送下一轮。设为 `parallel_tool_calls: false` 时，每次响应最多返回一个调用。[两轮工具调用示例](docs/INKLING-DEPLOYMENT.md#check-a-function-call)
-
-## 项目结构
-
-| 路径 | 职责 |
-| --- | --- |
-| [cmd/inkling-2-mini](cmd/inkling-2-mini) | 服务入口和基于 scratch 的 Docker 镜像 |
-| [internal/kfd](internal/kfd) | 设备访问、显存分配、AQL 队列和内核调度 |
-| [internal/inkling](internal/inkling) | 模型包加载、prefill、decode、投机验证和会话重放 |
-| [kernels/inkling](kernels/inkling) | HIP megakernel 源码及 gfx906 代码对象 |
-| [internal/server](internal/server)、[internal/tokenizer](internal/tokenizer) | HTTP 接口、对话与工具调用格式、分词 |
-| [compose.yaml](compose.yaml)、[docs](docs) | 容器配置、运维交接和恢复文档 |
-
-## 评测
-
-**性能。** 首页表格使用 MATH-500 第 133 题，均为冷缓存、单请求、DFlash2 贪心解码。Prefill 统计新计算的输入 token，decode 从首个输出 token 之后开始计数。8K 和 32K 请求未开启 logprobs；128K 请求额外返回每个位置的 top-3 logprobs。阶段目标为 prefill 2,500 token/s、decode 300 token/s。[8K 原始记录](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/benchmarks/inkling-2-mini_greedy_depth.json) · [32K 与 128K 原始记录](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/benchmarks/inkling-2-mini_scored_verify.json)
-
-**生成质量。** 早期 Go 构建在固定种子的贪心抽查中答对了 4/5 道 MATH-500 和 3/5 道 GPQA-Diamond。两条输出达到 4,096 token 上限，另有一道 GPQA 题选错。[逐题结果](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/benchmarks/inkling-2-mini_sampled.json)
-
-**工具调用闭环。** 部署验收中，模型调用 `get_order_status` 查询订单 `ZX42`。客户端回填结果后，模型返回确认码 `PINE-847`。第二轮复用了 213 个输入 token 中的 192 个。HTTP 验收记录保存在发布归档的 `deployment-check.json` 中。[交接与归档说明](docs/INKLING-HANDOVER.md#archive)
-
-运行 `go test ./...` 执行 Go 单元测试。线上冒烟检查可使用[两轮工具调用流程](docs/INKLING-DEPLOYMENT.md#check-a-function-call)。
-
-## 许可证
-
-仓库代码使用 [Unlicense](LICENSE)。目标模型和草稿模型的模型卡均标注权重采用 Apache 2.0 许可证。[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+原始记录在测试机的 `models/qwen4-bench/dense-g32-early-index-panels/`，包含 token ID、引擎计时和资源采样。工程记录保存了历次测量和对照实验。[工程记录](docs/QWEN4-35B-A3B-PLAN.zh-CN.md) · [原 Inkling 引擎文档](README.inkling.zh-CN.md)

@@ -1,125 +1,65 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+# Qwen4-35B-A3B on one AMD Instinct MI50
 
-# inkling-2-mini-mi50
+[简体中文](README.zh-CN.md)
 
-Single-stream text inference for Inkling-2-Mini on one 32 GiB AMD Instinct MI50 (gfx906). A static Go executable submits precompiled HIP megakernels directly to the Linux amdgpu/KFD driver. The target uses W8A8 quantization, and an FP16 DFlash2 drafter proposes tokens for verification. The Docker image contains the executable. The weights and tokenizer come from a read-only host mount.
+**Technical report · 7 December 2026.** One 32 GiB MI50 processed 327,680 input tokens and generated 1,024 output tokens in one request. Prefill reached **2,134.90 tokens/s**. Decode reached **126.36 tokens/s**. The two rates reached **37.12%** and **30.16%** of their reference ceilings. Both phases remain below the 80% acceptance threshold.
 
-The release supports **131,328 tokens for the prompt and output combined**. A 131,072-token prompt leaves room for 256 output tokens. The HTTP API supports text completions, streaming chat, function calls, and prefix reuse across turns.
+## Test method and results
 
-| Cold prompt | Prefill (tokens/s) | Decode (tokens/s) | Greedy request |
-| ---: | ---: | ---: | --- |
-| 8,192 | 2,242.23 | 124.51 | 152 output tokens |
-| 32,768 | 2,017.39 | 110.22 | 150 output tokens |
-| 131,072 | 1,452.28 | 72.12 | 130 output tokens, top-3 logprobs |
+The test used one GPU, one request at a time, and greedy decoding. Each request started with zero cached prompt tokens. The benchmark timed the engine after model loading. Prefill throughput equals uncached input tokens divided by prefill time. Decode throughput equals output tokens after the first token divided by decode time. The first token uses the logits from prefill. Draft proposals count toward throughput only when they become output tokens. [Benchmark code](cmd/qwen4-mi50/main.go)
 
-These are single-request measurements from earlier Go builds on the same card. The 128K timing includes the cost of returning logprobs. See [Evaluation](#evaluation) for the measurement conditions and original records.
+| Request | Input tokens | Output tokens | Prefill (tokens/s) | Decode (tokens/s) | Draft tokens accepted / verified |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MATH-500 | 76 | 104 | 638.78 | 179.91 | 77 / 133 |
+| GPQA-Diamond | 303 | 256 | 1,288.95 | 182.52 | 175 / 264 |
+| 320K retrieval | 327,680 | 1,024 | 2,134.90 | 126.36 | 580 / 997 |
 
-## Quick start
+The MATH answer `(3, π/2)` matched the reference. The GPQA answer was `C`. The reference answer was `D`. The long request returned the first, middle, and last markers in order. The values were `amber`, `cobalt`, and `orchid`. Both GPQA and the long request reached their output limits. All 360 output token IDs from the two short requests matched the serial target. All 1,384 output token IDs matched the previous build. Each row represents one request. The MATH and GPQA answer checks cover one item from each dataset. [Test inputs](tools/qwen4/bench_inputs.py)
 
-Run these commands from the repository root with a prepared KFD model pack. The [model weights](#model-weights) section covers pack preparation. If you have the local release archive, you can load its ready-built image and pack by following the [deployment guide](docs/INKLING-DEPLOYMENT.md).
+## Quantization and memory
+
+The target has 30 Gated DeltaNet (GDN) layers and 10 Qwen Sparse Attention (QSA) layers. Each layer selects eight of 256 routed experts and also uses a shared expert. Layer numbers start at zero.
+
+| Component | Format and placement |
+| --- | --- |
+| Target layers 0, 6, 7, and 22 | All projection and expert weights use FP16 on the GPU. |
+| Other 36 target layers | Dense projections, routers, shared experts, and routed experts use W4A8. Each group of 32 weights has one FP16 scale. The engine quantizes activations to INT8 during inference. |
+| Final residual mixer and target output head | W4A8 G32 on the GPU. DFlash2 shares the target output head. |
+| DFlash2 draft network | Five FP16 layers and an FP16 candidate selector. |
+| Runtime state | GDN stores its recurrent state in FP16 and accumulates updates in FP32. The target and the draft store keys and values in INT8. |
+| Engram and input embeddings | The 38.148 GiB Engram table stays on NVMe. Host RAM holds a row cache with a 256 MiB limit. The engine sends the requested row data to the GPU. It also reads input embeddings by row. |
+
+At 328,704 total positions, the pack accounts for about 23.38 GiB of resident GPU weights. Target keys, values, scales, and compressed indices require another 3.429 GiB. The measured run also used memory for recurrent state, work buffers, and queues. The highest sampled GPU memory use was **28.93 GiB**. Available host RAM fell to **7.92 GiB**. [Weight exporter](tools/qwen4/export.py) · [Engram reader](internal/qwen4/engram.go)
+
+## GPU execution and bottlenecks
+
+The Go runtime submits precompiled gfx906 HIP kernels through Linux KFD. Prefill processes up to 7,168 input positions per tile. Large tiles use separate grids for dense GDN projections and sparse attention. Starting at a 32K prefix, long QSA tiles pack queries and compressed keys into an existing work buffer. At a 96K prefix, scoring and selection fell from 21.09–21.24 ms to 17.94–18.11 ms. All 3,670,016 selected block IDs matched in this comparison. [Target dispatch](internal/qwen4/device.go) · [GPU kernels](kernels/qwen4)
+
+DFlash2 proposes continuations. One target megakernel verifies up to eight positions in a round, including the anchor. The engine commits the matching prefix. If a candidate differs, it restores the target state at the accepted boundary. On the long request it ran 443 verification rounds and accepted 580 of 997 candidate tokens (58.2%). [Generation and state handling](internal/qwen4/generate.go) · [Verification width policy](internal/qwen4/policy.go)
+
+| 320K phase | Wall time | Largest measured target stages | Fixed reference (tokens/s) | 80% threshold (tokens/s) |
+| --- | ---: | --- | ---: | ---: |
+| Prefill | 153.49 s | GDN 43.83 s (28.6%), QSA 39.20 s (25.5%), W4 experts 37.88 s (24.7%) | 5,750.77 | 4,600.62 |
+| Decode | 8.10 s | W4 experts 1.47 s (18.1%), residual mixing 1.32 s (16.3%), GDN 1.24 s (15.3%), QSA 1.23 s (15.2%) | 418.91 | 335.13 |
+
+The shares use the wall time of each phase. The roofline uses a separate, fixed routing and acceptance trace and device calibration. For prefill, optimize the GDN input projections first. They took 21.92 s within GDN. State updates took 13.74 s. For decode, optimize W4 expert verification first. Use the same prompt and verification widths to compare kernel changes. Then measure the full request with adaptive widths. [Phase counters](tools/qwen4/phase_profile.py) · [Roofline calculation](tools/qwen4/roofline.py)
+
+## Reproduce the measurement
+
+The benchmark used engine commit `2649256`. Commit `9512a5d` set the HTTP bind address. The combined capacity is 328,704 tokens. The service supports streaming chat and tool calls. Compose binds to `0.0.0.0:16002` by default. [Service configuration](compose.qwen4.yaml)
+
+1. Use Linux/amd64, Go 1.27, and one 32 GiB MI50. Give the process access to KFD and the GPU render device. The repository includes the gfx906 code objects.
+2. Put the exported model pack in `models/qwen4-dense-g32`. To make a pack, install NumPy and run `python3 tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`. Use the two snapshot directories as inputs and a new destination directory. The three output binary files occupy about 63.42 GiB on disk. [Target revision](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) · [Draft revision](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7)
+3. Put `gpqa_diamond.parquet` and `math500_test.jsonl` in `data/`. Install PyArrow and tiktoken for input preparation. Run the commands below from the repository root. Set `gpu_device` to the MI50 sysfs path on the test host. Use a new output directory for each run.
 
 ```bash
-# 1. Select the directory that contains plan.json and tensors.bin.
-export INKLING_MODEL_DIR="${INKLING_MODEL_DIR:-$PWD/models/kfd-channel}"
-test -s "$INKLING_MODEL_DIR/plan.json" && test -s "$INKLING_MODEL_DIR/tensors.bin"
-
-# 2. Build the executable and the local Docker image.
-./build.sh
-docker build -f cmd/inkling-2-mini/Dockerfile -t local/inkling-2-mini:go-mi50 dist
-
-# 3. Give the container the host's GPU device groups and start the service.
-export INKLING_RENDER_GID=$(stat -c %g /dev/kfd)
-export INKLING_VIDEO_GID=$(stat -c %g /dev/dri/card0)
-docker compose up -d
-
-# 4. Wait for model loading, then send a request.
-curl -fsS --retry 60 --retry-all-errors --retry-delay 2 --max-time 3 \
-  -o /dev/null -w '%{http_code}\n' http://127.0.0.1:16001/health
-curl -fsS http://127.0.0.1:16001/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"thinkingmachines/Inkling-2-Mini","messages":[{"role":"user","content":"What is 13 + 29?"}],"temperature":0,"reasoning_effort":"none","max_tokens":128}'
+./build.sh qwen4-mi50
+python3 tools/qwen4/bench_inputs.py models/qwen4-dense-g32 data models/qwen4-bench
+gpu_device=/sys/class/drm/card1/device
+run_dir=models/qwen4-bench/report-run
+QWEN4_PROFILE=all python3 tools/qwen4/measure.py --output "$run_dir" --device "$gpu_device" -- \
+  ./dist/qwen4-mi50 -model models/qwen4-dense-g32 -context 328704 -bench models/qwen4-bench -compare-prefix 256
+python3 tools/qwen4/phase_profile.py "$run_dir" --case long
 ```
 
-Compose publishes `0.0.0.0:16001` on the host and forwards it to port 8000 in the container. Clients use `http://<host>:16001/v1`. The service accepts requests without authentication. For a loopback-only native run, use `./dist/inkling-2-mini -model "$INKLING_MODEL_DIR" -listen 127.0.0.1:16001` with the GPU and port free.
-
-## Requirements
-
-| Component | Requirement |
-| --- | --- |
-| GPU | One 32 GiB MI50, gfx906, 60 compute units |
-| Host | Linux/amd64 with the amdgpu driver, KFD, and access to `/dev/kfd` and the DRM render device |
-| Container | Docker Engine and Docker Compose |
-| Build | Go 1.27 for the executable. The repository includes the compiled gfx906 code objects. |
-| Disk | About 27 GiB for the installed model pack. Allow additional space for the archive or conversion. |
-
-## Model weights
-
-The runtime reads an exported KFD pack. A Hugging Face snapshot is the input to the offline exporter. The release uses target revision `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` and draft revision `4f9088ea66c21f2b99ed657d1941c306b03e84d2`. [Target snapshot](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/c9d028302cd0f035fdf8e7e91f089a4ce94d2195) · [DFlash2 snapshot](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2)
-
-| File in the release pack | Contents |
-| --- | --- |
-| `tensors.bin` | Packed target and draft tensors plus execution data. 28,088,377,696 bytes. |
-| `plan.json` | Buffer layout, instruction streams, and GPU address relocations |
-| `tokenizer.json`, `tokenizer_config.json` | Vocabulary and tokenizer configuration |
-| `chat_template.jinja`, `generation_config.json` | Reference chat template and generation settings |
-
-To create the pack from the pinned snapshots, use the exporter from the archive tag on an available MI50. The conversion environment needs a gfx906-compatible ROCm PyTorch installation, NumPy and safetensors. After downloading the snapshots, allow 74 GiB free on the output filesystem, including a 20 GiB reserve. The output directory must be new. The example uses the Hugging Face CLI to download both snapshots. [Exporter and build notes](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/docs/INKLING.md#prepare-the-mounted-directory-once)
-
-```bash
-hf download thinkingmachines/Inkling-2-Mini --revision c9d028302cd0f035fdf8e7e91f089a4ce94d2195 --local-dir models/upstream/target
-hf download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 --local-dir models/upstream/draft
-
-work=$(mktemp -d)
-git archive inkling-pre-go-archive-20261130 tools/inkling | tar -x -C "$work"
-planner="$work/tools/inkling"
-cp "$planner/vllm/lib/libinkling.so" "$planner/vllm/lib/libinkling_prefill.so" "$planner/inkling/"
-(cd "$planner/inkling" && sha256sum -c ../release-libraries.sha256)
-python3 "$planner/export.py" --model "$PWD/models/upstream/target" \
-  --draft "$PWD/models/upstream/draft" --out "$PWD/models/kfd-channel"
-```
-
-For the pinned release pack, the SHA-256 of `tensors.bin` is `0127de05a2ab9ed0c513c1aa23b427524aaa99e7bcf1ec74832951cf6aa9f12f`. The archive also includes checksums for all six files.
-
-## Design decisions
-
-- **One GPU queue.** A Go worker owns the KFD queue and serves one request at a time. GPU code objects are embedded in the static binary. Python and ROCm user-space libraries are needed for conversion only when using the exporter above.
-- **Two stages of inference.** The compact prefill megakernel processes long prompts in chunks of up to 8,192 tokens. Decode uses the resident target megakernel. The DFlash2 drafter proposes up to seven tokens, and the target verifies the block before the server commits output. Greedy and sampled requests both support DFlash2.
-- **One active conversation cache.** The engine matches token IDs and `cache_salt` before it reuses KV and convolution state. Send the full history, including assistant reasoning, tool calls, and tool results. Keep earlier messages and settings stable. Read `usage.prompt_tokens_details.cached_tokens` to see how many positions were reused. Another conversation can replace the saved prefix.
-
-## API
-
-| Method and path | Use |
-| --- | --- |
-| `GET /health`, `GET /ping` | Check readiness. HTTP 200 has an empty body. |
-| `GET /v1/models` | Read the model ID and `max_model_len`. |
-| `POST /v1/chat/completions` | Text chat, reasoning, function calls, and optional SSE streaming |
-| `POST /v1/completions` | Generate from a text prompt or token IDs. |
-| `POST /tokenize`, `POST /detokenize` | Convert between text and token IDs. |
-| `POST /reset_prefix_cache` | Clear the in-memory prefix cache. |
-
-**Function calls.** Send declarations in `tools`. Set `tool_choice` to `auto`, `none`, `required`, or a named function. When `finish_reason` is `tool_calls`, read `message.tool_calls`. Streamed calls appear in `delta.tool_calls` with an `index` once their JSON arguments are complete. The client executes the function, appends the full assistant message and a `tool` message with the matching `tool_call_id`, and sends the history again. Set `parallel_tool_calls: false` to receive at most one call. [Two-turn example](docs/INKLING-DEPLOYMENT.md#check-a-function-call)
-
-## Project layout
-
-| Path | Responsibility |
-| --- | --- |
-| [cmd/inkling-2-mini](cmd/inkling-2-mini) | Server entry point and scratch Docker image |
-| [internal/kfd](internal/kfd) | Device access, memory allocation, AQL queue, and kernel dispatch |
-| [internal/inkling](internal/inkling) | Pack loading, prefill, decode, speculative verification, and replay |
-| [kernels/inkling](kernels/inkling) | HIP megakernels and compiled gfx906 code objects |
-| [internal/server](internal/server), [internal/tokenizer](internal/tokenizer) | HTTP API, chat and tool framing, and tokenization |
-| [compose.yaml](compose.yaml), [docs](docs) | Container configuration, operator handover, and recovery |
-
-## Evaluation
-
-**Performance.** Each row in the opening table used a cold MATH-500 #133 prompt, DFlash2, and greedy decoding. Prefill counts newly computed input tokens. Decode excludes the first output token. The 8K and 32K requests returned no logprobs. The 128K request also returned the top three logprobs per token. The interim targets are 2,500 prefill and 300 decode tokens/s. [8K measurement](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/benchmarks/inkling-2-mini_greedy_depth.json) · [32K and 128K measurements](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/benchmarks/inkling-2-mini_scored_verify.json)
-
-**Answer quality.** An earlier Go build answered 4/5 MATH-500 and 3/5 GPQA-Diamond questions correctly in a fixed-seed greedy check. Two responses reached the 4,096-token limit. One GPQA response selected the wrong option. [Per-question results](https://github.com/jwyjohn/inkling-2-mini-mi50/blob/inkling-pre-go-archive-20261130/benchmarks/inkling-2-mini_sampled.json)
-
-**Tool round trip.** In the deployment check, the model called `get_order_status` for order `ZX42`. After the client supplied the result, the model returned the confirmation code `PINE-847`. The second turn reused 192 of 213 input tokens. The release archive contains the HTTP results in `deployment-check.json`. [Operator handover](docs/INKLING-HANDOVER.md#archive)
-
-Run `go test ./...` for the Go unit tests. For one live check, follow the [function-call procedure](docs/INKLING-DEPLOYMENT.md#check-a-function-call).
-
-## License
-
-The repository code is released under the [Unlicense](LICENSE). The target and draft model cards list Apache 2.0 for the weights. [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+The original local run directory is `models/qwen4-bench/dense-g32-early-index-panels/`. It contains token IDs, engine timings, and resource samples. The engineering record contains earlier measurements and controlled comparisons. [Engineering record in Chinese](docs/QWEN4-35B-A3B-PLAN.zh-CN.md) · [Original Inkling engine documentation](README.inkling.md)
