@@ -11,7 +11,7 @@ services:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri
     ports:
-      - "127.0.0.1:${QWEN4_PORT:-16002}:8000"
+      - "0.0.0.0:${QWEN4_PORT:-16002}:8000"
     volumes:
       - ./dist/qwen4-mi50:/bin/qwen4-mi50:ro
       - ${QWEN4_MODEL_DIR:-./models/qwen4-dense-g32}:/models/qwen4:ro
