@@ -88,6 +88,26 @@ __device__ void select_blocks(Run &run) {
     __syncthreads();
   }
 }
+// One wave owns eight query channels or one channel of a narrow matrix.
+// Each case preserves the existing projection's G32 reduction order.
+template <int Width>
+__device__ __noinline__ void qsa_verifier_input(const Layer &layer, Row *rows, bool select, bool cacheOnly) {
+  auto groups = reinterpret_cast<uint4 *>(workgroup_scratch());
+  stage_dense_rows<Width, D>(groups, rows, Width);
+  int queries = cacheOnly ? 0 : 8192 / 8;
+  int indexStart = select ? 0 : 512;
+  for (int job = wave(); job < queries + 1024 + 640 - indexStart; job += waves()) {
+    int channel = job - queries;
+    if (channel < 0)
+      dense_wave_columns<Width, 8>(layer.w[AQ], groups, rows, rows->a, job);
+    else if (channel < 512)
+      dense_wave_columns<Width, 1>(layer.w[AK], groups, rows, rows->b, channel);
+    else if (channel < 1024)
+      dense_wave_columns<Width, 1>(layer.w[AV], groups, rows, rows->c, channel - 512);
+    else
+      dense_wave_columns<Width, 1>(layer.w[IDX], groups, rows, rows->idx, channel - 1024 + indexStart);
+  }
+}
 __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch, bool cacheOnly) {
   verifier_rows(run.count);
   int n = run.count;
@@ -97,18 +117,25 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   const bool select = !cacheOnly && (run.start + n) / 4 > 512;
   if (dense_w4(l.w[AQ]))
     prepare_dense<D>(r, r->panelInput, n, f, epoch);
-  if (!cacheOnly)
-    target_projection<D, 8192>(l.w[AQ], r, r->panelInput, r->a, n);
-  if (n >= 256 && !dense_w4(l.w[AK])) {
-    large_panel<0, 4, 4, 1, PanelUse::QsaKVIndex>(l.w[AK], r->panelInput, r->b, D, 1664, n, r, &l);
-  } else {
-    target_projection<D, 512>(l.w[AK], r, r->panelInput, r->b, n);
-    target_projection<D, 512>(l.w[AV], r, r->panelInput, r->c, n);
-    if (!select && dense_w4(l.w[IDX])) {
-      // The last 128 channels form the compressed key for future queries.
-      dense_project(l.w[IDX], r, r->idx + 512, D, 128, n, 0, 512 / 64);
+#if QWEN4_VERIFY_ROWS >= 3
+  if (dense_w4(l.w[AQ]))
+    qsa_verifier_input<QWEN4_VERIFY_ROWS>(l, r, select, cacheOnly);
+  else
+#endif
+  {
+    if (!cacheOnly)
+      target_projection<D, 8192>(l.w[AQ], r, r->panelInput, r->a, n);
+    if (n >= 256 && !dense_w4(l.w[AK])) {
+      large_panel<0, 4, 4, 1, PanelUse::QsaKVIndex>(l.w[AK], r->panelInput, r->b, D, 1664, n, r, &l);
     } else {
-      target_projection<D, 640>(l.w[IDX], r, r->panelInput, r->idx, n);
+      target_projection<D, 512>(l.w[AK], r, r->panelInput, r->b, n);
+      target_projection<D, 512>(l.w[AV], r, r->panelInput, r->c, n);
+      if (!select && dense_w4(l.w[IDX])) {
+        // The last 128 channels form the compressed key for future queries.
+        dense_project(l.w[IDX], r, r->idx + 512, D, 128, n, 0, 512 / 64);
+      } else {
+        target_projection<D, 640>(l.w[IDX], r, r->panelInput, r->idx, n);
+      }
     }
   }
   sync(f, epoch);
@@ -293,7 +320,12 @@ __device__ void qsa_output(const Layer &l, Run &run, int layer, uint32_t &epoch)
   pack_input(r->y, r->panelInput, 4096, n, f, epoch);
   if (dense_w4(l.w[AO]))
     prepare_dense<4096>(r, r->panelInput, n, f, epoch);
-  target_projection<4096, D>(l.w[AO], r, r->panelInput, r->result, n);
+#if QWEN4_VERIFY_ROWS >= 3
+  if (dense_w4(l.w[AO]))
+    verifier_output_projection<QWEN4_VERIFY_ROWS>(l.w[AO], r);
+  else
+#endif
+    target_projection<4096, D>(l.w[AO], r, r->panelInput, r->result, n);
   sync(f, epoch);
 }
 } // namespace q4

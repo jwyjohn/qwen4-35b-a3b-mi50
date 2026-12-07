@@ -281,10 +281,10 @@ __device__ void dense_verify(const uint8_t *w, Row *r, float *out, int k, int m,
   else
     dense_short<Width, 32>(w, r, out, k, m, n, stride);
 }
-// A wave computes one GDN projection panel. Keep the same K
+// A wave computes one W4 projection panel. Keep the same K
 // partitions and four-way reduction as the workgroup verifier.
 template <int Width, int Columns, int K = D>
-__device__ __forceinline__ void gdn_wave_columns(const H *weight, const uint4 *groupsInput, Row *rows,
+__device__ __forceinline__ void dense_wave_columns(const H *weight, const uint4 *groupsInput, Row *rows,
                                                   float *out, int panel) {
   constexpr int groups = K / 32, parts = 64 / Columns;
   int col = panel * Columns + lane() % Columns;
@@ -337,9 +337,23 @@ template <int Width> __device__ __noinline__ void gdn_verify_input(const Layer &
       first = (first + 128) % 480;
   for (int job = first; job < qkvPanels + zPanels; job += waves()) {
     if (job < qkvPanels)
-      gdn_wave_columns<Width, 8>(layer.w[GQKV], groupsInput, rows, rows->a, job);
+      dense_wave_columns<Width, 8>(layer.w[GQKV], groupsInput, rows, rows->a, job);
     else
-      gdn_wave_columns<Width, 4>(layer.w[GZ], groupsInput, rows, rows->b, job - qkvPanels);
+      dense_wave_columns<Width, 4>(layer.w[GZ], groupsInput, rows, rows->b, job - qkvPanels);
+  }
+}
+// QSA and GDN both project 4,096 gated channels back to the model width.
+template <int Width>
+__device__ __forceinline__ void verifier_output_projection(const H *weight, Row *rows) {
+  if constexpr (Width == 8) {
+    // Eight A8 rows fill the LDS. Reduce each panel inside a wave.
+    auto groups = reinterpret_cast<uint4 *>(workgroup_scratch());
+    stage_dense_rows<8, 4096>(groups, rows, 8);
+    for (int panel = wave(); panel < D / 4; panel += waves())
+      dense_wave_columns<8, 4, 4096>(weight, groups, rows, rows->result, panel);
+  } else {
+    dense_short<Width, 16, false, DenseOutput::Projection, 0, 1, 4096>(
+        dense_bytes(weight), rows, rows->result, 4096, D, Width, 0);
   }
 }
 struct DenseOperands {

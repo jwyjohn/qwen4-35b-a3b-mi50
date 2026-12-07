@@ -10,6 +10,10 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### QSA 验证投影共用激活
+
+三至八行目标验证把量化激活放入 LDS。查询、键、值和压缩索引投影共用该输入。每个 wave 计算八个查询通道或一个窄投影通道。QSA 和 GDN 使用相同的 W4 输出投影实现。在固定 GPQA 前缀上，三行验证的 QSA 输入及输出投影合计从 0.80 降到 0.51 ms，四行从 1.02 降到 0.59 ms，七行从 1.46 降到 0.76 ms。整轮耗时分别减少 0.28、0.29 和 0.51 ms。两行的整轮耗时接近，沿用原调度。短前缀和 2,053-token 前缀均通过一至八行的全词表核对。每轮目标验证仍提交一个 megakernel。
+
 ### 在工作组内复用 GDN 验证输入
 
 DFlash2 的目标验证按 G32 组和验证位置把 INT8 激活放入 LDS。三至八行验证的 QKV 和 Z 投影复用同一份激活。三行和四行验证的输出投影也复用 4,096 通道的激活。每轮目标验证提交一个 megakernel。
