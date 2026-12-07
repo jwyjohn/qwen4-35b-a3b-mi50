@@ -9,7 +9,8 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
   static_assert((Depth / 2) * (4 * Queries + Keys) * sizeof(uint32_t) <= 32768);
   auto kt = reinterpret_cast<uint32_t (*)[Keys]>(workgroup_scratch());
   auto qt = reinterpret_cast<uint32_t (*)[Queries * 4]>(workgroup_scratch() + (Depth / 2) * Keys);
-  int lid = threadIdx.x, col = lid % 16 * kc, r0 = lid / 16 * qr, blocks = (groups + Keys - 1) / Keys;
+  // Adjacent lanes read adjacent four-key vectors from the LDS banks.
+  int lid = threadIdx.x, col = lid % 16 * 4, r0 = lid / 16 * qr, blocks = (groups + Keys - 1) / Keys;
   for (int tile = blockIdx.x; tile < blocks * ((run.count + Queries - 1) / Queries); tile += gridDim.x) {
     int t0 = tile / blocks * Queries, g0 = tile % blocks * Keys;
     if (g0 >= (run.start + min(t0 + Queries, run.count)) / 4)
@@ -43,7 +44,7 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
         uint4 keys[kc / 4];
 #pragma unroll
         for (int j = 0; j < kc / 4; j++)
-          keys[j] = *reinterpret_cast<uint4 *>(&kt[k][col + 4 * j]);
+          keys[j] = *reinterpret_cast<uint4 *>(&kt[k][col + 64 * j]);
 #pragma unroll
         for (int r = 0; r < qr; r++) {
           uint4 qs = *reinterpret_cast<uint4 *>(&qt[k][(r0 + r) * 4]);
@@ -65,7 +66,7 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
     for (int r = 0; r < qr; r++)
 #pragma unroll
       for (int j = 0; j < kc; j++) {
-        int t = t0 + r0 + r, g = g0 + col + j;
+        int t = t0 + r0 + r, g = g0 + col + (j / 4) * 64 + j % 4;
         if (t < run.count && g < (run.start + t + 1) / 4) {
           float d = 0;
 #pragma unroll

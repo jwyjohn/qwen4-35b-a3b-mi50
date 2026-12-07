@@ -90,7 +90,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run)
 }
 // This pass has no grid-wide barrier. All (query, KV-head) jobs are independent.
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_sparse_prefill(Run run) {
-  prefill_attention(run, run.cache->q[run.first / 4]);
+  sparse_prefill_jobs(run, run.cache->q[run.first / 4]);
 }
 #endif
 

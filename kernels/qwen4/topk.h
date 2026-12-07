@@ -101,28 +101,65 @@ __device__ void filtered_pivots(Run &run, int parts, uint32_t &epoch) {
     int n = compact ? s.above : (run.start + t + 1) / 4;
     const float *row = compact ? run.r[t].expert : run.scores + size_t(t) * run.scoreStride;
     unsigned prefix = 0;
-    int rank = 512;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    int rank = 512, firstShift = 24;
+    // Keep bounded candidates in LDS across radix passes. Their extreme values
+    // identify equal leading bytes in the positive FP32 representation.
+    unsigned *values = sh + 512;
+    if (compact) {
+      float lo = INFINITY, hi = 0;
+      for (int i = lid; i < n; i += 256) {
+        float value = row[i];
+        values[i] = __float_as_uint(value);
+        lo = fminf(lo, value);
+        hi = fmaxf(hi, value);
+      }
+      lo = -maxval(-lo);
+      hi = maxval(hi);
+      if (!lane()) {
+        sh[256 + lid / 64] = __float_as_uint(lo);
+        sh[260 + lid / 64] = __float_as_uint(hi);
+      }
+      __syncthreads();
+      unsigned lower = min(min(sh[256], sh[257]), min(sh[258], sh[259]));
+      unsigned upper = max(max(sh[260], sh[261]), max(sh[262], sh[263]));
+      if (lower == upper) {
+        prefix = lower;
+        firstShift = -8;
+      } else {
+        firstShift = (31 - __clz(lower ^ upper)) & ~7;
+        prefix = firstShift == 24 ? 0 : lower & (~0u << (firstShift + 8));
+      }
+      __syncthreads();
+    }
+    for (int shift = firstShift; shift >= 0; shift -= 8) {
       sh[lid] = 0;
       __syncthreads();
       unsigned mask = shift == 24 ? 0 : ~0u << (shift + 8);
       for (int i = lid; i < n; i += 256) {
-        unsigned u = __float_as_uint(row[i]);
+        unsigned u = compact ? values[i] : __float_as_uint(row[i]);
         if ((u & mask) == prefix)
           atomicAdd(sh + ((u >> shift) & 255), 1u);
       }
       __syncthreads();
-      if (!lid) {
-        int bucket = 255;
-        while (bucket && rank > int(sh[bucket]))
-          rank -= sh[bucket--];
-        prefix |= unsigned(bucket) << shift;
-        sh[256] = prefix;
-        sh[257] = rank;
+      unsigned v = sh[255 - lid], total = v;
+#pragma unroll
+      for (int k = 1; k < 64; k *= 2) {
+        auto p = __shfl_up(total, k);
+        if (lane() >= k)
+          total += p;
+      }
+      if (lane() == 63)
+        sh[256 + lid / 64] = total;
+      __syncthreads();
+      for (int i = 0; i < int(lid / 64); i++)
+        total += sh[256 + i];
+      if (total >= rank && total - v < rank) {
+        sh[260] = prefix | (unsigned(255 - lid) << shift);
+        sh[261] = rank - (total - v);
       }
       __syncthreads();
-      prefix = sh[256];
-      rank = sh[257];
+      prefix = sh[260];
+      rank = sh[261];
       __syncthreads();
     }
     if (!lid) {

@@ -147,7 +147,7 @@ struct alignas(16) SparsePrefillTile {
 };
 static_assert(sizeof(SparsePrefillTile) <= 32 * 1024);
 
-__device__ __noinline__ void prefill_attention(Run &run, QCache cache) {
+__device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
   constexpr int T = 64, CachedHeads = 4;
   auto &tile = *reinterpret_cast<SparsePrefillTile *>(workgroup_scratch());
   int lid = threadIdx.x, key = lid / 8, part = lid % 8;
@@ -259,4 +259,6 @@ __device__ __noinline__ void prefill_attention(Run &run, QCache cache) {
     __syncthreads();
   }
 }
+// The resident target also calls this loop. Keep its register allocation local.
+__device__ __noinline__ void prefill_attention(Run &run, QCache cache) { sparse_prefill_jobs(run, cache); }
 } // namespace q4
