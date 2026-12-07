@@ -23,17 +23,24 @@ __device__ void filtered_pivots(Run &run, int parts, uint32_t &epoch) {
     const float *row = run.scores + size_t(t) * run.scoreStride;
     int first = n * lid / 256, end = n * (lid + 1) / 256;
     unsigned hash = (unsigned(t) * 1237331u + unsigned(lid) * 2654435761u) ^ 0x94d049bbu;
-    sh[lid] = __float_as_uint(row[first + hash % unsigned(end - first)]);
-    __syncthreads();
+    unsigned sample = __float_as_uint(row[first + hash % unsigned(end - first)]);
     for (int length = 2; length <= 256; length *= 2) {
       for (int offset = length / 2; offset; offset /= 2) {
-        unsigned a = sh[lid], b = sh[lid ^ offset];
+        unsigned other;
+        if (offset < 64) {
+          other = __shfl_xor(sample, offset);
+        } else {
+          sh[lid] = sample;
+          __syncthreads();
+          other = sh[lid ^ offset];
+          __syncthreads();
+        }
         bool low = ((lid & length) == 0) == ((lid & offset) == 0);
-        __syncthreads();
-        sh[lid] = low ? min(a, b) : max(a, b);
-        __syncthreads();
+        sample = low ? min(sample, other) : max(sample, other);
       }
     }
+    sh[lid] = sample;
+    __syncthreads();
     if (!lid) {
       auto &s = radix_row(run.r[t]);
       int quantile = min(255, max(1, 2048 * 256 / n));
@@ -133,7 +140,7 @@ __device__ __noinline__ void distributed_topk(Run &run, uint32_t &epoch) {
   int parts = min(32, max(1, (run.start + run.count + 4095) / 4096));
   int lid = threadIdx.x, wid = lid / 64;
   auto sh = workgroup_scratch();
-  if (run.count >= 16 && run.start / 4 >= 8192) {
+  if (run.start / 4 >= 8192) {
     filtered_pivots(run, parts, epoch);
   } else {
     for (int t = blockIdx.x; t < run.count; t += gridDim.x) {
@@ -205,7 +212,7 @@ __device__ __noinline__ void distributed_topk(Run &run, uint32_t &epoch) {
   // read the retained IDs in their original order. A full interval handles
   // an overflow or a tie at the sampled score.
   int divisions = parts * 4, slots = candidateIDs / divisions;
-  bool filtered = run.count >= 16 && run.start / 4 >= 8192;
+  bool filtered = run.start / 4 >= 8192;
   for (int pass = 0; pass < 2; pass++) {
     for (int job = wave(); job < run.count * divisions; job += waves()) {
       int t = job / divisions, section = job % divisions;

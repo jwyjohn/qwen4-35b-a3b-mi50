@@ -77,6 +77,11 @@ __device__ bool packed_gdn_input(const Run &run) {
          size_t(min(run.count, 256)) * run.scoreStride * sizeof(float) >=
              size_t(run.count) * 16 * sizeof(GDNBlock);
 }
+// The long packed loop uses a separate register allocation. The fixed-width
+// verifier keeps its short state update inside the target forward.
+#ifndef QWEN4_VERIFY_ROWS
+__attribute__((noinline))
+#endif
 __device__ void gdn_recurrent(Run &run, H *state, int idx) {
   verifier_rows(run.count);
   if (packed_gdn_input(run)) {

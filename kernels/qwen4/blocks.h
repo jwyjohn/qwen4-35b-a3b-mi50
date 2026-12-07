@@ -45,6 +45,54 @@ __device__ void norm_control(Row *rows, const H *weights, int count) {
     __syncthreads();
   }
 }
+// Four waves project the same eight feature indices in four residual streams.
+template <int Width> __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int count) {
+  verifier_rows(count);
+  constexpr int cols = 8, chunks = 32;
+  int lid = threadIdx.x, ch = lane() % cols, shard = lane() / cols, stream = lid / 64;
+  auto inputs = reinterpret_cast<uint4(*)[chunks]>(workgroup_scratch());
+  auto gate = reinterpret_cast<float (*)[Width][cols]>(inputs + Width);
+  for (int j = lid; j < count * chunks; j += 256)
+    inputs[j / chunks][j % chunks] = reinterpret_cast<const uint4 *>(rows[j / chunks].mix)[j % chunks];
+  __syncthreads();
+  for (int tile = blockIdx.x; tile < D / cols; tile += gridDim.x) {
+    int feature = tile * cols + ch;
+    auto weights = fp16_panel(w, stream * D + feature, 256, 3);
+    uint4 wt[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+      wt[k] = weights[(shard + 8 * k) * cols];
+#pragma unroll
+    for (int t = 0; t < Width; t++) {
+      if (t >= count)
+        break;
+      float acc = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++)
+        acc = packed_dot8(wt[k], inputs[t][shard + 8 * k], acc);
+#pragma unroll
+      for (int sh = 32; sh >= cols; sh /= 2)
+        acc += __shfl_down(acc, sh);
+      if (lane() < cols)
+        gate[stream][t][ch] = sig(fp16(acc));
+    }
+    __syncthreads();
+    if (lid < count * (cols / 2)) {
+      int t = lid / (cols / 2), k = lid % (cols / 2) * 2, f = tile * cols + k;
+      float a = 0, b = 0;
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        auto norm = *reinterpret_cast<const float2 *>(rows[t].norm + i * D + f);
+        a = fmaf(norm.x, gate[i][t][k], a);
+        b = fmaf(norm.y, gate[i][t][k + 1], b);
+      }
+      float x = fp16(a * .25f), y = fp16(b * .25f);
+      *reinterpret_cast<float2 *>(rows[t].x + f) = make_float2(x, y);
+      rows[t].panelInput[f / 2] = halfPair(x, y);
+    }
+    __syncthreads();
+  }
+}
 __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e) {
   verifier_rows(n);
   if (n < 16)
@@ -66,12 +114,25 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
       hi += v.a[p * 256 + j + 1];
     }
     float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
-    v.panelInput[j / 2] = halfPair(x, y);
+    if (n <= 8)
+      reinterpret_cast<uint32_t *>(v.mix)[j / 2] = halfPair(x, y);
+    else
+      v.panelInput[j / 2] = halfPair(x, y);
   }
   if (inject)
     for (int i = tid(); i < n * 4; i += nt())
       r[i / 4].inject[i % 4] = fp16(2 * sig(.25f * r[i / 4].inject[i % 4]));
   sync(f, e);
+  if (n <= 8) {
+    if (n == 1)
+      verifier_control_up<1>(l.w[base + 2], r, n);
+    else if (n <= 4)
+      verifier_control_up<4>(l.w[base + 2], r, n);
+    else
+      verifier_control_up<8>(l.w[base + 2], r, n);
+    sync(f, e);
+    return;
+  }
   linear_panel<256, 4 * D>(l.w[base + 2], r->panelInput, r->mix, n);
   sync(f, e);
   for (int i = tid(); i < n * (D / 2); i += nt()) {
