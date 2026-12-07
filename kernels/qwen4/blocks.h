@@ -2,8 +2,54 @@
 #include "expert_prefill.h"
 #include "gdn_state.h"
 namespace q4 {
+// Four waves normalize one residual stream. Keep each input in registers
+// until its RMS is available. The short verifier has at most 60 streams.
+__device__ void norm_control(Row *rows, const H *weights, int count) {
+  int lid = threadIdx.x;
+  auto partial = reinterpret_cast<float *>(workgroup_scratch());
+  for (int job = blockIdx.x; job < count * 4; job += gridDim.x) {
+    Row &r = rows[job / 4];
+    int base = (job % 4) * D;
+    auto src = reinterpret_cast<const float4 *>(r.res + base);
+    auto w = reinterpret_cast<const uint2 *>(weights + base);
+    float4 input[2];
+    float norm2 = 0;
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+      float4 v = src[k * 256 + lid];
+      input[k] = v;
+      norm2 = fmaf(v.x, v.x, norm2);
+      norm2 = fmaf(v.y, v.y, norm2);
+      norm2 = fmaf(v.z, v.z, norm2);
+      norm2 = fmaf(v.w, v.w, norm2);
+    }
+    norm2 = sum(norm2);
+    if (!lane())
+      partial[lid / 64] = norm2;
+    __syncthreads();
+    float scale = rsqrtf((partial[0] + partial[1] + partial[2] + partial[3]) / float(D) + 1e-6f);
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+      int at = k * 256 + lid;
+      uint2 encoded = w[at];
+      auto wt = reinterpret_cast<const H *>(&encoded);
+      float4 v = input[k];
+      v.x = fp16(v.x * scale * (1.f + __half2float(wt[0])));
+      v.y = fp16(v.y * scale * (1.f + __half2float(wt[1])));
+      v.z = fp16(v.z * scale * (1.f + __half2float(wt[2])));
+      v.w = fp16(v.w * scale * (1.f + __half2float(wt[3])));
+      reinterpret_cast<float4 *>(r.norm + base)[at] = v;
+      reinterpret_cast<uint2 *>(r.panelInput + base / 2)[at] =
+          make_uint2(halfPair(v.x, v.y), halfPair(v.z, v.w));
+    }
+    __syncthreads();
+  }
+}
 __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e) {
-  norm(r->res, r->norm, l.w[base], D, 4, n, true, r->panelInput);
+  if (n < 16)
+    norm_control(r, l.w[base], n);
+  else
+    norm(r->res, r->norm, l.w[base], D, 4, n, true, r->panelInput);
   sync(f, e);
   control_down(l.w[base + 1], r, n);
   if (inject)
@@ -14,7 +60,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     int j = 2 * (i % 128);
     float lo = 0, hi = 0;
 #pragma unroll
-    for (int p = 0; p < controlSplits; p++) {
+    for (int p = 0; p < (n < 16 ? shortControlSplits : controlSplits); p++) {
       lo += v.a[p * 256 + j];
       hi += v.a[p * 256 + j + 1];
     }
@@ -158,7 +204,9 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
   bool wide = n >= (high ? 512 : 192);
   if (n >= 4) {
-    if (wide)
+    if (!high && n >= 1024)
+      group_experts<32>(r, n, plan);
+    else if (wide)
       group_experts<16>(r, n, plan);
     else
       group_experts<4>(r, n, plan);
@@ -168,8 +216,10 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     run.ticks[440 + layer * 4] = __builtin_amdgcn_s_memrealtime();
   if (wide && high)
     wide_fp16<false>(l.w[GATEUP], r, plan);
+  else if (n >= 1024)
+    wide_w4<false, 32>(l.w[GATEUP], r, plan);
   else if (wide)
-    wide_w4<false>(l.w[GATEUP], r, plan);
+    wide_w4<false, 16>(l.w[GATEUP], r, plan);
   else if (!high)
     panel_projection<false>(l, r, n, plan);
   else
@@ -196,8 +246,10 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   if (wide && high) {
     pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
     wide_fp16<true>(l.w[DOWN], r, plan);
-  } else if (wide)
-    wide_w4<true>(l.w[DOWN], r, plan);
+  } else if (n >= 1024)
+    wide_w4<true, 32>(l.w[DOWN], r, plan);
+  else if (wide)
+    wide_w4<true, 16>(l.w[DOWN], r, plan);
   else if (!high)
     panel_projection<true>(l, r, n, plan);
   else {

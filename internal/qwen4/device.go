@@ -152,7 +152,7 @@ func panelShift(t Tensor) int32 {
 	if m == Vocab {
 		return 2
 	}
-	if n >= 512 && m >= 1024 {
+	if n == 8192 && m == 256 || n >= 512 && m >= 1024 {
 		return 6
 	}
 	if n >= 1024 && m <= 512 {

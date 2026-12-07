@@ -112,8 +112,9 @@ func (e *Engine) draft(anchor int32) ([]int32, error) {
 // The GPU records seven sets of candidates and the best successor for each
 // possible predecessor. A correction can reuse that path inside this request.
 type draftLattice struct {
-	tokens [7][16]int32
-	edges  [7][16]int32
+	tokens     [7][16]int32
+	edges      [7][16]int32
+	confidence [7][16]float32
 }
 
 func (l *draftLattice) continuation(offset int, anchor int32) []int32 {
@@ -379,11 +380,13 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 	latticeStart := -1
 	lattice := (*draftLattice)(unsafe.Pointer(uintptr(e.candidates.VA + 80*4)))
 	var draftWall, verifyWall, restoreWall, contextWall time.Duration
+	var policy verificationPolicy
 	for more {
 		start, h := e.Position, e.History
 		stageStart := time.Now()
 		ids := []int32{anchor}
 		fresh := false
+		var confidence [7]float32
 		if spec && req.MaxTokens-res.Output > 1 {
 			var path []int32
 			if latticeStart >= 0 {
@@ -400,6 +403,8 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 				latticeStart, fresh = start, true
 			}
 			ids = path[:min(len(path), req.MaxTokens-res.Output)]
+			confidence = lattice.pathConfidence(start-latticeStart, ids)
+			ids = ids[:policy.width(confidence, len(ids), time.Since(stageStart))]
 			if err = e.copy(e.recurrent.VA, e.backup.VA, e.recurrentBytes); err != nil {
 				return nil, err
 			}
@@ -413,7 +418,11 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 		if err = e.target(ids, len(ids)); err != nil {
 			return nil, err
 		}
-		verifyWall += time.Since(stageStart)
+		verifiedTime := time.Since(stageStart)
+		verifyWall += verifiedTime
+		if spec {
+			policy.observeCost(len(ids), verifiedTime)
+		}
 		acceptedInputs := 0
 		for j := range ids {
 			st, err := choose(j)
@@ -423,6 +432,9 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			anchor = st.Token
 			acceptedInputs = j + 1
 			match := j+1 < len(ids) && st.Token == ids[j+1]
+			if spec && j+1 < len(ids) {
+				policy.observeEdge(confidence[j], match)
+			}
 			if match {
 				res.Accepted++
 			}

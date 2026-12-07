@@ -334,6 +334,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRu
   }
   sync(a.flags, e);
   int *tokens = a.ids + 80, *edges = tokens + 7 * candidatesPerRow;
+  float *confidence = reinterpret_cast<float *>(edges + 7 * candidatesPerRow);
   for (int job = wave(); job < (a.count - 1) * 16; job += waves()) {
     int t = 1 + job / 16, prev = job % 16;
     if (!lane())
@@ -343,8 +344,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRu
     float score = lane() < 16 ? a.r[t].gu[prev * 16 + lane()] : -INFINITY;
     float best = maxval(score);
     auto winners = __ballot(lane() < 16 && score == best);
-    if (!lane())
+    float mass = sum(lane() < 16 ? expf(score - best) : 0.f);
+    if (!lane()) {
       edges[job] = winners ? __ffsll(winners) - 1 : 0;
+      confidence[job] = mass > 0 ? 1.f / mass : 0.f;
+    }
   }
   sync(a.flags, e);
   if (!tid()) {

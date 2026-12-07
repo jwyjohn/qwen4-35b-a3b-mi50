@@ -5,6 +5,8 @@ namespace q4 {
 // Wide dense matrices store 64 contiguous channels for the tiled GEMM.
 // The verifier partitions each panel across several short dot products.
 __device__ int panel_shift(int n, int m) {
+  if (n == 8192 && m == 256)
+    return 6;
   return n >= 512 && m >= 1024 ? 6 : n >= 1024 && m <= 512 ? 0 : n >= 512 ? 2 : 3;
 }
 __device__ const uint4 *fp16_panel(const H *w, int col, int width, int shift) {
@@ -78,7 +80,8 @@ __device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float
   }
 }
 template <int M, int Splits = 1>
-__device__ __forceinline__ void panel_gemm(const H *w, const uint32_t *x, float *out, int n, int m, int rows) {
+__device__ __forceinline__ void panel_gemm(const H *w, const uint32_t *x, float *out, int n, int m,
+                                           int rows) {
   constexpr int depth = 16;
   constexpr int mr = M / 16;
   auto b = reinterpret_cast<uint32_t (*)[64]>(workgroup_scratch());
@@ -133,6 +136,69 @@ __device__ __forceinline__ void panel_gemm(const H *w, const uint32_t *x, float 
       }
   }
 }
+// Long dense projections reuse eight activations and eight channels per lane.
+__device__ __noinline__ void large_panel(const H *w, const uint32_t *x, float *out, int kdim, int m,
+                                         int rows) {
+  constexpr int M = 128, N = 128, mr = M / 16, nr = N / 16;
+  auto b = reinterpret_cast<uint32_t (*)[N]>(workgroup_scratch());
+  auto a = reinterpret_cast<uint32_t (*)[M]>(workgroup_scratch() + 16 * N);
+  int lid = threadIdx.x, c = lid % 16 * nr, r = lid / 16 * mr;
+  for (int tile = blockIdx.x; tile < (m / N) * ((rows + M - 1) / M); tile += gridDim.x) {
+    int c0 = tile % (m / N) * N, t0 = tile / (m / N) * M;
+    float acc[mr][nr] = {};
+    for (int start = 0; start < kdim; start += 32) {
+#pragma unroll
+      for (int i = lid; i < 4 * N; i += 256) {
+        int j = (i / 256) * 64 + i % 64, k = i / 64 % 4;
+        auto p = fp16_panel(w, c0 + j, kdim, 6);
+        uint4 wt = p[(start / 8 + k) * 64];
+        b[4 * k][j] = wt.x;
+        b[4 * k + 1][j] = wt.y;
+        b[4 * k + 2][j] = wt.z;
+        b[4 * k + 3][j] = wt.w;
+      }
+#pragma unroll
+      for (int i = lid; i < 4 * M; i += 256) {
+        int j = i / 4, k = i % 4;
+        uint4 v = t0 + j < rows ? reinterpret_cast<const uint4 *>(row(x, t0 + j))[start / 8 + k]
+                                : make_uint4(0, 0, 0, 0);
+        a[4 * k][j] = v.x;
+        a[4 * k + 1][j] = v.y;
+        a[4 * k + 2][j] = v.z;
+        a[4 * k + 3][j] = v.w;
+      }
+      __syncthreads();
+#pragma unroll 4
+      for (int k = 0; k < 16; k++) {
+        uint4 v[nr / 4];
+        uint32_t x[mr];
+#pragma unroll
+        for (int j = 0; j < nr / 4; j++)
+          v[j] = *reinterpret_cast<const uint4 *>(&b[k][c + 4 * j]);
+#pragma unroll
+        for (int i = 0; i < mr; i++)
+          x[i] = a[k][r + i];
+#pragma unroll
+        for (int i = 0; i < mr; i++)
+#pragma unroll
+          for (int j = 0; j < nr / 4; j++) {
+            acc[i][4 * j] = dot2(v[j].x, x[i], acc[i][4 * j]);
+            acc[i][4 * j + 1] = dot2(v[j].y, x[i], acc[i][4 * j + 1]);
+            acc[i][4 * j + 2] = dot2(v[j].z, x[i], acc[i][4 * j + 2]);
+            acc[i][4 * j + 3] = dot2(v[j].w, x[i], acc[i][4 * j + 3]);
+          }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < mr; i++)
+      if (r + t0 + i < rows)
+#pragma unroll
+        for (int j = 0; j < nr; j += 4)
+          *reinterpret_cast<float4 *>(row(out, t0 + r + i) + c0 + c + j) =
+              make_float4(fp16(acc[i][j]), fp16(acc[i][j + 1]), fp16(acc[i][j + 2]), fp16(acc[i][j + 3]));
+  }
+}
 template <int Width, bool Raw = false>
 __device__ __forceinline__ void short_projection(const H *w, const uint32_t *x, float *out, int n, int m,
                                                  int rows, const float *factors = nullptr) {
@@ -149,28 +215,46 @@ __device__ __forceinline__ void short_projection(const H *w, const uint32_t *x, 
 // The 8192 by 256 hyperconnection projects into too few channel panels to
 // fill the card. Assign independent K stripes and merge their FP32 results.
 constexpr int controlSplits = 8;
+constexpr int shortControlSplits = 16;
 template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
-  constexpr int K = 8192, M = 256, T = controlSplits, span = K / T;
-  for (int job = wave(); job < M * T * ((n + Width - 1) / Width); job += waves()) {
-    int col = job % M, stripe = job / M % T, t0 = job / (M * T) * Width;
-    const uint4 *b = reinterpret_cast<const uint4 *>(w + size_t(col) * K + stripe * span);
-    float acc[Width] = {};
-    for (int k = lane(); k < span / 8; k += 64) {
-      uint4 wt = b[k];
+  constexpr int K = 8192, M = 256, C = 16, S = shortControlSplits, span = K / S / 8;
+  int lid = threadIdx.x, waveIn = lid / 64, channel = lane() % C, part = lid / C;
+  auto tile = reinterpret_cast<uint4(*)[span]>(workgroup_scratch());
+  auto partial = reinterpret_cast<float (*)[Width][C]>(workgroup_scratch() + Width * span * 4);
+  for (int job = blockIdx.x; job < (M / C) * S * ((n + Width - 1) / Width); job += gridDim.x) {
+    int col = job % (M / C) * C + channel, stripe = job / (M / C) % S, t0 = job / ((M / C) * S) * Width;
+    for (int i = lid; i < Width * span; i += 256) {
+      int t = i / span, k = i % span;
+      const uint4 *x = reinterpret_cast<const uint4 *>(r[min(t0 + t, n - 1)].panelInput);
+      tile[t][k] = x[stripe * span + k];
+    }
+    __syncthreads();
+    float sum[Width] = {};
+    const uint4 *wt = fp16_panel(w, col, K, 6) + stripe * span * 64;
 #pragma unroll
-      for (int j = 0; j < Width; j++) {
-        const uint4 *x =
-            reinterpret_cast<const uint4 *>(r[min(t0 + j, n - 1)].panelInput) + stripe * (span / 8);
-        acc[j] = packed_dot8(wt, x[k], acc[j]);
-      }
+    for (int k = part; k < span; k += 256 / C) {
+      uint4 b = wt[k * 64];
+#pragma unroll
+      for (int t = 0; t < Width; t++)
+        sum[t] = packed_dot8(b, tile[t][k], sum[t]);
     }
 #pragma unroll
-    for (int j = 0; j < Width; j++)
-      if (t0 + j < n) {
-        float v = sum(acc[j]);
-        if (!lane())
-          r[t0 + j].a[stripe * M + col] = v;
-      }
+    for (int t = 0; t < Width; t++) {
+      float p = sum[t];
+#pragma unroll
+      for (int k = 32; k >= C; k /= 2)
+        p += __shfl_down(p, k);
+      if (lane() < C)
+        partial[waveIn][t][channel] = p;
+    }
+    __syncthreads();
+    for (int i = lid; i < Width * C; i += 256) {
+      int t = i / C, c = i % C;
+      if (t0 + t < n)
+        r[t0 + t].a[stripe * M + col - channel + c] =
+            (partial[0][t][c] + partial[1][t][c]) + (partial[2][t][c] + partial[3][t][c]);
+    }
+    __syncthreads();
   }
 }
 __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
@@ -178,6 +262,8 @@ __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
     panel_gemm<32, controlSplits>(w, r->panelInput, r->a, 8192, 256, n);
   else if (n == 1)
     small_control<1>(w, r, n);
+  else if (n <= 4)
+    small_control<4>(w, r, n);
   else
     small_control<8>(w, r, n);
 }
@@ -192,12 +278,15 @@ __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *
       short_projection<4>(w, x, out, n, m, rows);
     else
       short_projection<8>(w, x, out, n, m, rows);
-  } else if (m >= 2048 && rows >= 64)
+  } else if (m >= 4096 && n >= 512 && rows >= 256)
+    large_panel(w, x, out, n, m, rows);
+  else if (m >= 2048 && rows >= 64)
     panel_gemm<64>(w, x, out, n, m, rows);
   else
     panel_gemm<16>(w, x, out, n, m, rows);
 }
-template <int K, int M> __device__ void small_projection(const H *w, const uint32_t *x, float *out, int rows) {
+template <int K, int M>
+__device__ void small_projection(const H *w, const uint32_t *x, float *out, int rows) {
   for (int work = wave(); work < rows * M; work += waves()) {
     int t = work / M, j = work % M;
     const uint4 *a = reinterpret_cast<const uint4 *>(row(x, t)),
