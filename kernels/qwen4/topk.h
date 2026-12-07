@@ -1,9 +1,12 @@
 #pragma once
 #include "common.h"
 namespace q4 {
+constexpr int pivotCapacity = 4096;
+constexpr int candidateIDs = 8192;
+static_assert(pivotCapacity + candidateIDs <= sizeof(Row::expert) / sizeof(float));
 struct RadixRow {
   unsigned histogram[256], prefix;
-  int rank, larger[32], equal[32];
+  int rank, larger[128], equal[128], retained[128];
   unsigned hint;
   int above, ties;
 };
@@ -13,7 +16,6 @@ __device__ int lane_prefix(uint64_t mask) { return __popcll(mask & ((uint64_t(1)
 // counts certify the pivot. If the bounded candidate slab is insufficient,
 // refine the complete score row. Both paths retain the original tie order.
 __device__ void filtered_pivots(Run &run, int parts, uint32_t &epoch) {
-  constexpr int capacity = 4096;
   int lid = threadIdx.x;
   auto sh = workgroup_scratch();
   for (int t = blockIdx.x; t < run.count; t += gridDim.x) {
@@ -48,25 +50,35 @@ __device__ void filtered_pivots(Run &run, int parts, uint32_t &epoch) {
     const float *row = run.scores + size_t(t) * run.scoreStride;
     auto &scratch = run.r[t].expert;
     unsigned hint = s.hint;
-    int last = n * (p + 1) / parts;
-    int equal = 0;
-    for (int base = n * p / parts; base < last; base += 256) {
-      int i = base + lid;
-      float v = i < last ? row[i] : 0.f;
-      auto keep = __ballot(i < last && __float_as_uint(v) > hint);
-      equal += i < last && __float_as_uint(v) == hint;
+    int section = p * 4 + lid / 64, divisions = parts * 4;
+    int first = n * section / divisions, end = n * (section + 1) / divisions;
+    int slots = candidateIDs / divisions, retained = 0, equal = 0;
+    auto *ids = reinterpret_cast<int *>(scratch + pivotCapacity) + section * slots;
+    for (int base = first; base < end; base += 64) {
+      int i = base + lane();
+      float v = i < end ? row[i] : 0.f;
+      auto keep = __ballot(i < end && __float_as_uint(v) > hint);
+      equal += i < end && __float_as_uint(v) == hint;
       int count = __popcll(keep), start = 0;
       if (!lane() && count)
         start = atomicAdd(&s.above, count);
       start = __shfl(start, 0);
-      int index = start + lane_prefix(keep);
-      if ((keep & (uint64_t(1) << lane())) && index < capacity)
-        scratch[index] = v;
+      int offset = lane_prefix(keep);
+      if (keep & (uint64_t(1) << lane())) {
+        if (start + offset < pivotCapacity)
+          scratch[start + offset] = v;
+        if (retained + offset < slots)
+          ids[retained + offset] = i;
+      }
+      retained += count;
     }
     for (int k = 32; k; k /= 2)
       equal += __shfl_down(equal, k);
-    if (!lane() && equal)
-      atomicAdd(&s.ties, equal);
+    if (!lane()) {
+      s.retained[section] = retained;
+      if (equal)
+        atomicAdd(&s.ties, equal);
+    }
   }
   sync(run.barrier, epoch);
   for (int t = blockIdx.x; t < run.count; t += gridDim.x) {
@@ -78,7 +90,7 @@ __device__ void filtered_pivots(Run &run, int parts, uint32_t &epoch) {
       }
       continue;
     }
-    bool compact = s.above >= 512 && s.above <= capacity;
+    bool compact = s.above >= 512 && s.above <= pivotCapacity;
     int n = compact ? s.above : (run.start + t + 1) / 4;
     const float *row = compact ? run.r[t].expert : run.scores + size_t(t) * run.scoreStride;
     unsigned prefix = 0;
@@ -188,81 +200,71 @@ __device__ void distributed_topk(Run &run, uint32_t &epoch) {
       sync(run.barrier, epoch);
     }
   }
-  for (int job = blockIdx.x; job < run.count * parts; job += gridDim.x) {
-    int t = job / parts, p = job % parts, groups = (run.start + t + 1) / 4;
-    if (groups <= 512)
-      continue;
-    auto &s = radix_row(run.r[t]);
-    unsigned pivot = s.prefix;
-    const float *row = run.scores + size_t(t) * run.scoreStride;
-    int gt = 0, eq = 0;
-    for (int b = groups * p / parts + lid; b < groups * (p + 1) / parts; b += 256) {
-      unsigned u = __float_as_uint(row[b]);
-      gt += u > pivot;
-      eq += u == pivot;
-    }
-    for (int k = 32; k; k /= 2) {
-      gt += __shfl_down(gt, k);
-      eq += __shfl_down(eq, k);
-    }
-    if (!lane()) {
-      sh[wid] = gt;
-      sh[4 + wid] = eq;
-    }
-    __syncthreads();
-    if (!lid) {
-      s.larger[p] = sh[0] + sh[1] + sh[2] + sh[3];
-      s.equal[p] = sh[4] + sh[5] + sh[6] + sh[7];
-    }
-    __syncthreads();
-  }
-  sync(run.barrier, epoch);
-  for (int t = tid(); t < run.count; t += nt()) {
-    auto &s = radix_row(run.r[t]);
-    int a = 0, b = 0;
-    if ((run.start + t + 1) / 4 <= 512)
-      continue;
-    for (int p = 0; p < parts; p++) {
-      int x = s.larger[p], y = s.equal[p];
-      s.larger[p] = a;
-      s.equal[p] = b;
-      a += x;
-      b += y;
-    }
-  }
-  sync(run.barrier, epoch);
-  for (int job = blockIdx.x; job < run.count * parts; job += gridDim.x) {
-    int t = job / parts, p = job % parts, groups = (run.start + t + 1) / 4;
-    if (groups <= 512)
-      continue;
-    auto &s = radix_row(run.r[t]);
-    unsigned pivot = s.prefix;
-    int gt = s.larger[p], eq = s.equal[p], first = groups * p / parts, end = groups * (p + 1) / parts;
-    const float *row = run.scores + size_t(t) * run.scoreStride;
-    int *out = run.selected + t * 512;
-    for (int base = first; base < end; base += 256) {
-      int b = base + lid;
-      unsigned u = b < end ? __float_as_uint(row[b]) : 0;
-      auto g = __ballot(b < end && u > pivot), e = __ballot(b < end && u == pivot);
-      if (!lane()) {
-        sh[wid] = __popcll(g);
-        sh[4 + wid] = __popcll(e);
+  // Each wave owns a contiguous interval. When the sampled bound holds,
+  // read the retained IDs in their original order. A full interval handles
+  // an overflow or a tie at the sampled score.
+  int divisions = parts * 4, slots = candidateIDs / divisions;
+  bool filtered = run.count >= 16 && run.start / 4 >= 8192;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int job = wave(); job < run.count * divisions; job += waves()) {
+      int t = job / divisions, section = job % divisions;
+      int groups = (run.start + t + 1) / 4;
+      if (groups <= 512)
+        continue;
+      auto &s = radix_row(run.r[t]);
+      unsigned pivot = s.prefix;
+      int first = groups * section / divisions, n = groups * (section + 1) / divisions - first;
+      const float *row = run.scores + size_t(t) * run.scoreStride;
+      const auto *ids = reinterpret_cast<const int *>(run.r[t].expert + pivotCapacity) + section * slots;
+      bool compact = filtered && pivot > s.hint && s.retained[section] <= slots;
+      if (compact)
+        n = s.retained[section];
+      int gt = pass ? s.larger[section] : 0, eq = pass ? s.equal[section] : 0;
+      auto out = run.selected + t * 512;
+      int rank = s.rank;
+      for (int base = 0; base < n; base += 64) {
+        int i = base + lane(), b = first + i;
+        if (compact && i < n)
+          b = ids[i];
+        unsigned u = i < n ? __float_as_uint(row[b]) : 0;
+        auto g = __ballot(i < n && u > pivot), e = __ballot(i < n && u == pivot);
+        if (pass && i < n) {
+          if (u > pivot)
+            out[gt + lane_prefix(g)] = b;
+          else if (u == pivot && eq + lane_prefix(e) < rank)
+            out[512 - rank + eq + lane_prefix(e)] = b;
+        }
+        gt += __popcll(g);
+        eq += __popcll(e);
       }
-      __syncthreads();
-      int ix = gt + lane_prefix(g), equal = eq + lane_prefix(e);
-      for (int w = 0; w < wid; w++) {
-        ix += sh[w];
-        equal += sh[4 + w];
+      if (!pass && !lane()) {
+        s.larger[section] = gt;
+        s.equal[section] = eq;
       }
-      if (b < end) {
-        if (u > pivot)
-          out[ix] = b;
-        else if (u == pivot && equal < s.rank)
-          out[512 - s.rank + equal] = b;
+    }
+    if (!pass) {
+      sync(run.barrier, epoch);
+      for (int job = wave(); job < run.count * 2; job += waves()) {
+        int t = job / 2;
+        if ((run.start + t + 1) / 4 <= 512)
+          continue;
+        auto &s = radix_row(run.r[t]);
+        int *counts = job % 2 ? s.equal : s.larger;
+        int carry = 0;
+        for (int base = 0; base < divisions; base += 64) {
+          int i = base + lane(), count = i < divisions ? counts[i] : 0, total = count;
+#pragma unroll
+          for (int k = 1; k < 64; k *= 2) {
+            int prev = __shfl_up(total, k);
+            if (lane() >= k)
+              total += prev;
+          }
+          if (i < divisions)
+            counts[i] = carry + total - count;
+          carry += __shfl(total, 63);
+        }
       }
-      gt += sh[0] + sh[1] + sh[2] + sh[3];
-      eq += sh[4] + sh[5] + sh[6] + sh[7];
-      __syncthreads();
+      sync(run.barrier, epoch);
     }
   }
 }

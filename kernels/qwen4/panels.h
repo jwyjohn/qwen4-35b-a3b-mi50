@@ -212,18 +212,18 @@ __device__ __noinline__ void large_panel(const H *w, const uint32_t *x, float *o
               make_float4(fp16(acc[i][j]), fp16(acc[i][j + 1]), fp16(acc[i][j + 2]), fp16(acc[i][j + 3]));
   }
 }
-template <int Width, bool Raw = false>
+template <int Width, bool Raw = false, bool Cached = false>
 __device__ __forceinline__ void short_projection(const H *w, const uint32_t *x, float *out, int n, int m,
                                                  int rows, const float *factors = nullptr) {
   int shift = panel_shift(n, m);
   if (shift == 6)
-    panel_short<Width, 4, Raw, 64>(w, x, out, n, m, rows, factors);
+    panel_short<Width, 4, Raw, 64, Cached>(w, x, out, n, m, rows, factors);
   else if (shift == 0)
-    panel_short<Width, 1, Raw>(w, x, out, n, m, rows, factors);
+    panel_short<Width, 1, Raw, 1, Cached>(w, x, out, n, m, rows, factors);
   else if (shift == 2)
-    panel_short<Width, 4, Raw>(w, x, out, n, m, rows, factors);
+    panel_short<Width, 4, Raw, 4, Cached>(w, x, out, n, m, rows, factors);
   else
-    panel_short<Width, 8, Raw>(w, x, out, n, m, rows, factors);
+    panel_short<Width, 8, Raw, 8, Cached>(w, x, out, n, m, rows, factors);
 }
 // The 8192 by 256 hyperconnection projects into too few channel panels to
 // fill the card. Assign independent K stripes and merge their FP32 results.
@@ -355,6 +355,11 @@ __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *
       verifier_projection<4>(w, x, out, n, m, rows);
     else
       verifier_projection<8>(w, x, out, n, m, rows);
+  } else if (rows >= 2 && rows <= 8 && n <= 2048) {
+    if (rows <= 4)
+      short_projection<4, false, true>(w, x, out, n, m, rows);
+    else
+      short_projection<8, false, true>(w, x, out, n, m, rows);
   } else if (rows < 16) {
     if (rows == 1)
       short_projection<1>(w, x, out, n, m, rows);

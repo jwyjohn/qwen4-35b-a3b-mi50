@@ -95,7 +95,104 @@ __device__ void conv_side(Row *r, int n, float *src, float *dst, const H *base, 
 __device__ void draft_output(const H *w, Row *r, float *input, int k, int n, bool scaled, uint32_t *f,
                              uint32_t &e) {
   pack_input(input, r->panelInput, k, n, f, e);
-  short_projection<8, true>(w, r->panelInput, r->result, k, D, n, scaled ? &r->sharedGate : nullptr);
+  if (k == D)
+    short_projection<8, true, true>(w, r->panelInput, r->result, k, D, n);
+  else
+    short_projection<8, true>(w, r->panelInput, r->result, k, D, n, scaled ? &r->sharedGate : nullptr);
+}
+// A block handles one head and one interval of the 2048-position ring.
+// Use eight lanes per key and update the softmax after 32 positions.
+__device__ void tiled_draft_attention(DraftRun &a, int layer) {
+  constexpr int Lanes = 8, splits = 8, stride = 130, tile = 256 / Lanes;
+  auto val = reinterpret_cast<float (*)[128]>(workgroup_scratch());
+  float *score = reinterpret_cast<float *>(workgroup_scratch() + tile * 128);
+  float *stats = score + tile;
+  int lid = threadIdx.x, c = lane(), w = lid / 64;
+  for (int job = blockIdx.x; job < a.count * 16 * splits; job += gridDim.x) {
+    int t = job / (16 * splits), h = job / splits % 16, shard = job % splits, pos = a.start + t;
+    int begin = max(0, pos - 2047), length = pos + 1 - begin;
+    int first = begin + length * shard / splits, end = begin + length * (shard + 1) / splits;
+
+    float *query = a.r[t].a + h * 128;
+    constexpr int width = 128 / Lanes;
+    int dim = (lid % Lanes) * width, headBase = h / 8 * 128;
+    float q[width];
+#pragma unroll
+    for (int k = 0; k < width; k++)
+      q[k] = query[dim + k];
+    float out = 0;
+    if (lid == 0) {
+      stats[0] = -INFINITY;
+      stats[1] = 0;
+    }
+    __syncthreads();
+    for (int start = first; start < end; start += tile) {
+      int key = lid / Lanes, p = start + key;
+      float d = 0;
+      if (p < end && p < a.start) {
+        int ix = (layer * 2048 + p % 2048) * 512 + headBase + dim;
+        float ks = __half2float(a.scales[ix / 64]), vs = __half2float(a.scales[ix / 64 + 4]);
+#pragma unroll
+        for (int k = 0; k < width; k += 4) {
+          uint32_t keyBytes = *reinterpret_cast<const uint32_t *>(a.kv + ix + k);
+          uint32_t valueBytes = *reinterpret_cast<const uint32_t *>(a.kv + ix + 256 + k);
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            int8_t kb = int8_t(keyBytes >> (8 * j)), vb = int8_t(valueBytes >> (8 * j));
+            d = fmaf(q[k + j], float(kb), d);
+            val[key][dim + k + j] = vs * float(vb);
+          }
+        }
+        d *= ks;
+      } else if (p < end) {
+        auto &r = a.r[p - a.start];
+#pragma unroll
+        for (int j = 0; j < width; j++) {
+          d = fmaf(q[j], r.b[headBase + dim + j], d);
+          val[key][dim + j] = r.c[headBase + dim + j];
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < width; j++)
+          val[key][dim + j] = 0;
+      }
+#pragma unroll
+      for (int off = Lanes / 2; off; off /= 2)
+        d += __shfl_down(d, off);
+      if (!(lid % Lanes))
+        score[key] = p < end ? d * rsqrtf(128.f) : -INFINITY;
+      __syncthreads();
+      if (!w) {
+        float d = c < tile ? score[c] : -INFINITY;
+        float m = fmaxf(stats[0], maxval(d)), s = expf(d - m), den = sum(s);
+        if (c < tile)
+          score[c] = s;
+        if (!c) {
+          float shrink = expf(stats[0] - m);
+          stats[0] = m;
+          stats[1] = stats[1] * shrink + den;
+          stats[2] = shrink;
+        }
+      }
+      __syncthreads();
+      out *= stats[2];
+#pragma unroll
+      for (int j = 0; j < tile / 2; j++)
+        out = fmaf(val[(lid / 128) * (tile / 2) + j][lid % 128], score[lid / 128 * (tile / 2) + j], out);
+      __syncthreads();
+    }
+    if (lid >= 128)
+      val[0][lid - 128] = out;
+    __syncthreads();
+    float *dst = a.r[t].partial + (h * splits + shard) * stride;
+    if (lid < 128)
+      dst[lid] = out + val[0][lid];
+    if (!lid) {
+      dst[128] = stats[0];
+      dst[129] = stats[1];
+    }
+    __syncthreads();
+  }
 }
 __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
   Row *r = a.r;
@@ -124,40 +221,44 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
       // Parallelize the 2048-position window across eight waves per query.
       // Keep candidate KV in the block and committed KV in the INT8 ring.
       constexpr int splits = 8, stride = 130;
-      for (int i = wave(); i < n * 16 * splits; i += waves()) {
-        int t = i / (16 * splits), h = i / splits % 16, shard = i % splits, off = (h / 8) * 128 + lane(),
-            pos = a.start + t;
-        int first = max(0, pos - 2047), length = pos + 1 - first;
-        float *q = r[t].a + h * 128;
-        float q0 = q[lane()], q1 = q[lane() + 64];
-        float out[2] = {}, best = -INFINITY, den = 0;
-        for (int p = first + length * shard / splits; p < first + length * (shard + 1) / splits; p++) {
-          float k[2], v[2];
+      if (a.start >= 256) {
+        tiled_draft_attention(a, layer);
+      } else {
+        for (int i = wave(); i < n * 16 * splits; i += waves()) {
+          int t = i / (16 * splits), h = i / splits % 16, shard = i % splits, off = (h / 8) * 128 + lane(),
+              pos = a.start + t;
+          int first = max(0, pos - 2047), length = pos + 1 - first;
+          float *q = r[t].a + h * 128;
+          float q0 = q[lane()], q1 = q[lane() + 64];
+          float out[2] = {}, best = -INFINITY, den = 0;
+          for (int p = first + length * shard / splits; p < first + length * (shard + 1) / splits; p++) {
+            float k[2], v[2];
 #pragma unroll
-          for (int j = 0; j < 2; j++) {
-            int c = off + 64 * j;
-            if (p < a.start) {
-              int ix = (layer * 2048 + p % 2048) * 512 + c;
-              k[j] = float(a.kv[ix]) * __half2float(a.scales[ix / 64]);
-              v[j] = float(a.kv[ix + 256]) * __half2float(a.scales[(ix + 256) / 64]);
-            } else {
-              k[j] = r[p - a.start].b[c];
-              v[j] = r[p - a.start].c[c];
+            for (int j = 0; j < 2; j++) {
+              int c = off + 64 * j;
+              if (p < a.start) {
+                int ix = (layer * 2048 + p % 2048) * 512 + c;
+                k[j] = float(a.kv[ix]) * __half2float(a.scales[ix / 64]);
+                v[j] = float(a.kv[ix + 256]) * __half2float(a.scales[(ix + 256) / 64]);
+              } else {
+                k[j] = r[p - a.start].b[c];
+                v[j] = r[p - a.start].c[c];
+              }
             }
+            float d = sum(q0 * k[0] + q1 * k[1]) * rsqrtf(128.f);
+            float m = fmaxf(best, d), old = expf(best - m), add = expf(d - m);
+            den = den * old + add;
+            best = m;
+            out[0] = out[0] * old + v[0] * add;
+            out[1] = out[1] * old + v[1] * add;
           }
-          float d = sum(q0 * k[0] + q1 * k[1]) * rsqrtf(128.f);
-          float m = fmaxf(best, d), old = expf(best - m), add = expf(d - m);
-          den = den * old + add;
-          best = m;
-          out[0] = out[0] * old + v[0] * add;
-          out[1] = out[1] * old + v[1] * add;
-        }
-        float *part = r[t].partial + (h * splits + shard) * stride;
-        part[lane()] = out[0];
-        part[64 + lane()] = out[1];
-        if (!lane()) {
-          part[128] = best;
-          part[129] = den;
+          float *part = r[t].partial + (h * splits + shard) * stride;
+          part[lane()] = out[0];
+          part[64 + lane()] = out[1];
+          if (!lane()) {
+            part[128] = best;
+            part[129] = den;
+          }
         }
       }
       sync(f, e);
@@ -344,9 +445,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRu
     float score = lane() < 16 ? a.r[t].gu[prev * 16 + lane()] : -INFINITY;
     float best = maxval(score);
     auto winners = __ballot(lane() < 16 && score == best);
+    int first = winners ? __ffsll(winners) - 1 : 0;
+    float runnerUp = maxval(lane() != first ? score : -INFINITY);
+    auto alternatives = __ballot(lane() < 16 && lane() != first && score == runnerUp);
     float mass = sum(lane() < 16 ? expf(score - best) : 0.f);
     if (!lane()) {
-      edges[job] = winners ? __ffsll(winners) - 1 : 0;
+      edges[job] = first;
+      reinterpret_cast<int *>(confidence + 7 * candidatesPerRow)[job] =
+          alternatives ? __ffsll(alternatives) - 1 : first;
       confidence[job] = mass > 0 ? 1.f / mass : 0.f;
     }
   }

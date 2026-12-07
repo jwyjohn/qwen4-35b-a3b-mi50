@@ -44,7 +44,7 @@ template <int Width = 4> __device__ void group_experts(Row *r, int n, int *plan)
   }
 }
 // Each wave consumes a weight panel for all tokens assigned to this expert.
-template <bool Down, int Width>
+template <bool Down, int Width, bool Cached>
 __device__ void expert_fp16(const H *w, Row *r, int expert, const int (&pairs)[Width], int used, int panel) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024, Cols = 16;
   int col = panel * Cols + lane() % Cols;
@@ -54,8 +54,11 @@ __device__ void expert_fp16(const H *w, Row *r, int expert, const int (&pairs)[W
   for (int t = 0; t < Width; t++) {
     int p = pairs[t];
     Row &v = r[p / 8];
-    x[t] = reinterpret_cast<const uint4 *>(Down ? reinterpret_cast<const uint32_t *>(v.b) + (p % 8) * (K / 2)
-                                                : v.panelInput);
+    if constexpr (Cached)
+      x[t] = reinterpret_cast<const uint4 *>(workgroup_scratch()) + (Down ? p * (K / 8) : (p / 8) * (K / 8));
+    else
+      x[t] = reinterpret_cast<const uint4 *>(
+          Down ? reinterpret_cast<const uint32_t *>(v.b) + (p % 8) * (K / 2) : v.panelInput);
   }
   float acc[Width] = {};
   for (int k = lane() / Cols; k < K / 8; k += 64 / Cols) {
@@ -133,7 +136,7 @@ __device__ void run_expert_panel(const H *w, Row *r, int expert, const int *item
   for (int j = 0; j < Width; j++)
     pairs[j] = items[min(j, used - 1)];
   if constexpr (High)
-    expert_fp16<Down, Width>(w, r, expert, pairs, used, panel);
+    expert_fp16<Down, Width, Cached>(w, r, expert, pairs, used, panel);
   else
     panel_dot<Down, Width, Cached>(w, r, expert, pairs, used, panel);
 }
@@ -142,11 +145,15 @@ __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan)
   constexpr int N = Down ? D : 1024, panels = N / (High ? 16 : 64);
   const H *weights = l.w[Down ? DOWN : GATEUP];
   if constexpr (Cached) {
-    constexpr int vectors = (Down ? 4096 : 2048) / 16;
+    constexpr int vectors = (High ? 2 : 1) * (Down ? 4096 : 2048) / 16;
     auto dst = reinterpret_cast<uint4 *>(workgroup_scratch());
     for (int i = threadIdx.x; i < n * vectors; i += 256) {
       Row &v = r[i / vectors];
-      auto src = reinterpret_cast<const uint4 *>(Down ? v.qm : v.qx);
+      const uint4 *src;
+      if constexpr (High)
+        src = Down ? reinterpret_cast<const uint4 *>(v.b) : reinterpret_cast<const uint4 *>(v.panelInput);
+      else
+        src = reinterpret_cast<const uint4 *>(Down ? v.qm : v.qx);
       dst[i] = src[i % vectors];
     }
     __syncthreads();

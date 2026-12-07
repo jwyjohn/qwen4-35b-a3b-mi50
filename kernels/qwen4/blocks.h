@@ -224,6 +224,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     panel_projection<false, false, true>(l, r, n, plan);
   else if (!high)
     panel_projection<false>(l, r, n, plan);
+  else if (n <= 8)
+    panel_projection<false, true, true>(l, r, n, plan);
   else
     panel_projection<false, true>(l, r, n, plan);
   sync(f, e);
@@ -258,7 +260,10 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     panel_projection<true>(l, r, n, plan);
   else {
     pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
-    panel_projection<true, true>(l, r, n, plan);
+    if (n <= 4)
+      panel_projection<true, true, true>(l, r, n, plan);
+    else
+      panel_projection<true, true>(l, r, n, plan);
   }
   sync(f, e);
   for (int i = tid(); i < n * D; i += nt()) {

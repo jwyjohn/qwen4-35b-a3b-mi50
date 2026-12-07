@@ -115,6 +115,7 @@ type draftLattice struct {
 	tokens     [7][16]int32
 	edges      [7][16]int32
 	confidence [7][16]float32
+	second     [7][16]int32
 }
 
 func (l *draftLattice) continuation(offset int, anchor int32) []int32 {
@@ -398,6 +399,15 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 				path, err = e.draft(anchor)
 				if err != nil {
 					return nil, err
+				}
+				if e.routeWriter != nil {
+					if err = e.routeWriter.Encode(struct {
+						Event                 string
+						Position              int
+						Tokens, Edges, Second [7][16]int32
+					}{"lattice", start, lattice.tokens, lattice.edges, lattice.second}); err != nil {
+						return nil, err
+					}
 				}
 				res.DraftLatticeBuilds++
 				latticeStart, fresh = start, true
