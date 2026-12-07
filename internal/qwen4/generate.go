@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
 
 	"time"
@@ -56,6 +57,9 @@ func (e *Engine) initDraft() error {
 	if err != nil {
 		return err
 	}
+	if os.Getenv("QWEN4_DRAFT_TRACE") != "" {
+		e.candidates.Bytes()[64] = 1
+	}
 	e.Draft = draftArgs{Model: model, Rows: e.args.Rows, Barrier: e.args.Barrier, KV: kv.VA, Scales: scales.VA, Embedding: e.emb.VA, Logits: lg.VA, IDs: e.candidates.VA}
 	return nil
 }
@@ -91,7 +95,7 @@ func (e *Engine) draft(anchor int32) ([]int32, error) {
 	out := append([]int32(nil), ids...)
 	for _, id := range out {
 		if id < 0 || id >= Vocab {
-			return nil, fmt.Errorf("invalid DFlash2 proposal %d", id)
+			return nil, fmt.Errorf("invalid DFlash2 proposal %v, numeric trace [nonfinite, maxabs, min, first] %v", out, unsafe.Slice((*float32)(unsafe.Pointer(uintptr(e.candidates.VA+128))), 40))
 		}
 	}
 	return out, nil

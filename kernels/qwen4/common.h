@@ -29,7 +29,7 @@ struct alignas(16) Row {
     float partial[16 * 6 * 258];
   };
   float xScale, midScale[8];
-  int8_t qx[D], qm[8 * 512];
+  alignas(16) int8_t qx[D], qm[8 * 512];
   float aux[5 * D];
 };
 struct QCache {
@@ -110,6 +110,18 @@ __device__ float dot2(uint32_t w, uint32_t x, float a) {
   return a;
 }
 __device__ float dot(const H *w, const float *x, int n) {
+  if (n >= 512) {
+    float a = 0, b = 0, c = 0, d = 0;
+    for (int k = lane(); k < n / 8; k += 64) {
+      uint4 weights = reinterpret_cast<const uint4 *>(w)[k];
+      const float *v = x + k * 8;
+      a = dot2(weights.x, halfPair(v[0], v[1]), a);
+      b = dot2(weights.y, halfPair(v[2], v[3]), b);
+      c = dot2(weights.z, halfPair(v[4], v[5]), c);
+      d = dot2(weights.w, halfPair(v[6], v[7]), d);
+    }
+    return sum((a + b) + (c + d));
+  }
   float acc = 0;
   for (int k = lane() * 2; k < n; k += 128)
     acc = dot2(*reinterpret_cast<const uint32_t *>(w + k), halfPair(x[k], x[k + 1]), acc);
@@ -118,44 +130,84 @@ __device__ float dot(const H *w, const float *x, int n) {
 // One tile reuses each weight across sixteen tokens. The padded strides avoid
 // LDS bank conflicts as waves change from loading K to reading the output axes.
 __device__ void linear_tile(const H *w, float *x, float *out, int n, int m, int rows) {
-  __shared__ uint32_t weights[32][33], inputs[16][33];
+  __shared__ uint32_t weights[32][65], inputs[32][33];
   int lid = threadIdx.x, lx = lid % 16, ly = lid / 16;
-  int cols = (m + 31) / 32;
-  for (int tile = blockIdx.x; tile < cols * ((rows + 15) / 16); tile += gridDim.x) {
-    int c0 = 32 * (tile % cols), t0 = 16 * (tile / cols);
-    float a = 0, b = 0;
+  int cols = (m + 63) / 64;
+  for (int tile = blockIdx.x; tile < cols * ((rows + 31) / 32); tile += gridDim.x) {
+    int c0 = 64 * (tile % cols), t0 = 32 * (tile / cols);
+    float a[2][4] = {};
     for (int k0 = 0; k0 < n; k0 += 64) {
-      for (int j = lid; j < 32 * 32; j += 256) {
+      for (int j = lid; j < 64 * 32; j += 256) {
         int c = j / 32, k = j % 32;
-        weights[c][k] =
+        weights[k][c] =
             c0 + c < m ? *reinterpret_cast<const uint32_t *>(w + size_t(c0 + c) * n + k0 + k * 2) : 0;
       }
-      for (int j = lid; j < 16 * 32; j += 256) {
+      for (int j = lid; j < 32 * 32; j += 256) {
         int t = j / 32, k = j % 32;
         float *v = row(x, t0 + t) + k0 + k * 2;
-        inputs[t][k] = t0 + t < rows ? halfPair(v[0], v[1]) : 0;
+        inputs[k][t] = t0 + t < rows ? halfPair(v[0], v[1]) : 0;
       }
       __syncthreads();
-#pragma unroll
+#pragma unroll 8
       for (int k = 0; k < 32; k++) {
-        uint32_t v = inputs[ly][k];
-        a = dot2(weights[lx][k], v, a);
-        b = dot2(weights[lx + 16][k], v, b);
+        uint32_t v0 = inputs[k][ly], v1 = inputs[k][ly + 16];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          uint32_t v = weights[k][lx + 16 * c];
+          a[0][c] = dot2(v, v0, a[0][c]);
+          a[1][c] = dot2(v, v1, a[1][c]);
+        }
       }
       __syncthreads();
     }
-    if (t0 + ly < rows) {
-      float *dst = row(out, t0 + ly);
-      if (c0 + lx < m)
-        dst[c0 + lx] = fp16(a);
-      if (c0 + lx + 16 < m)
-        dst[c0 + lx + 16] = fp16(b);
+#pragma unroll
+    for (int t = 0; t < 2; t++)
+      if (t0 + ly + 16 * t < rows) {
+        float *dst = row(out, t0 + ly + 16 * t);
+#pragma unroll
+        for (int c = 0; c < 4; c++)
+          if (c0 + lx + 16 * c < m)
+            dst[c0 + lx + 16 * c] = fp16(a[t][c]);
+      }
+  }
+}
+template <int Width> __device__ void linear_short(const H *w, float *x, float *out, int n, int m, int rows) {
+  for (int j = wave(); j < m; j += waves()) {
+    float a[Width] = {};
+    if(n>=512){
+      for(int k=lane();k<n/8;k+=64){
+        uint4 v=reinterpret_cast<const uint4*>(w+size_t(j)*n)[k];
+        #pragma unroll
+        for(int t=0;t<Width;t++)if(t<rows){
+          float*p=row(x,t)+8*k;
+          a[t]=dot2(v.x,halfPair(p[0],p[1]),a[t]);a[t]=dot2(v.y,halfPair(p[2],p[3]),a[t]);
+          a[t]=dot2(v.z,halfPair(p[4],p[5]),a[t]);a[t]=dot2(v.w,halfPair(p[6],p[7]),a[t]);
+        }
+      }
+    }else{
+      for(int k=2*lane();k<n;k+=128){
+        uint32_t v=*reinterpret_cast<const uint32_t*>(w+size_t(j)*n+k);
+        #pragma unroll
+        for(int t=0;t<Width;t++)if(t<rows){float*p=row(x,t)+k;a[t]=dot2(v,halfPair(p[0],p[1]),a[t]);}
+      }
     }
+#pragma unroll
+    for (int t = 0; t < Width; t++)
+      if (t < rows) {
+        float v = sum(a[t]);
+        if (!lane())
+          row(out, t)[j] = fp16(v);
+      }
   }
 }
 __device__ void linear(const H *w, float *x, float *out, int n, int m, int rows) {
   if (rows >= 16 && m >= 128) {
     linear_tile(w, x, out, n, m, rows);
+    return;
+  }
+  if(rows==1 && m>=256){linear_short<1>(w,x,out,n,m,rows);return;}
+  if (rows >= 2 && rows <= 8 && m >= 256) {
+    linear_short<8>(w, x, out, n, m, rows);
     return;
   }
   for (int i = wave(); i < m * rows; i += waves()) {

@@ -129,17 +129,17 @@ __device__ void moe(const Layer &l, Row *r, int n, bool high, int *plan, uint32_
   if (n >= 32) {
     group_experts(r, n, plan);
     sync(f, e);
-    if (high)
-      grouped_projection<false, true>(l, r, plan);
-    else
-      grouped_projection<false, false>(l, r, plan);
-  } else
+  }
+  if (!high)
+    panel_projection<false>(l, r, n, plan);
+  else if (n >= 32)
+    grouped_projection<false, true>(l, r, plan);
+  else
     for (int i = wave(); i < n * 8 * 1024; i += waves()) {
       Row &a = r[i / (8 * 1024)];
       int k = (i / 1024) % 8, j = i % 1024, id = a.ids[k];
       size_t index = (size_t(id) * 1024 + j) * D;
-      float v = high ? dot(l.w[GATEUP] + index, a.x, D)
-                     : w4dot((const uint8_t *)l.w[GATEUP] + index / 32 * 18, a.qx, a.xScale, D);
+      float v = dot(l.w[GATEUP] + index, a.x, D);
       if (!lane())
         a.gu[k * 1024 + j] = fp16(v);
     }
@@ -158,19 +158,16 @@ __device__ void moe(const Layer &l, Row *r, int n, bool high, int *plan, uint32_
     }
     sync(f, e);
   }
-  if (n >= 32) {
-    if (high)
-      grouped_projection<true, true>(l, r, plan);
-    else
-      grouped_projection<true, false>(l, r, plan);
-  } else
+  if (!high)
+    panel_projection<true>(l, r, n, plan);
+  else if (n >= 32)
+    grouped_projection<true, true>(l, r, plan);
+  else
     for (int i = wave(); i < n * 8 * D; i += waves()) {
       Row &a = r[i / (8 * D)];
       int k = (i / D) % 8, j = i % D, id = a.ids[k];
       size_t index = (size_t(id) * D + j) * 512;
-      float v = high
-                    ? dot(l.w[DOWN] + index, a.mid + k * 512, 512)
-                    : w4dot((const uint8_t *)l.w[DOWN] + index / 32 * 18, a.qm + k * 512, a.midScale[k], 512);
+      float v = dot(l.w[DOWN] + index, a.mid + k * 512, 512);
       if (!lane())
         a.expert[k * D + j] = fp16(v);
     }

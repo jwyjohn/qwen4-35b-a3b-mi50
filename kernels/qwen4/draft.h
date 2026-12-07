@@ -23,6 +23,28 @@ struct DraftRun {
   int *ids;
   int start, count, anchor;
 };
+// Record a compact numeric trace for diagnosing an invalid proposal.
+__device__ void draft_probe(DraftRun &a, float *v, int n, int stage) {
+  if (wave() != 0 || !a.ids[16])
+    return;
+  float bad = 0, largest = 0, smallest = INFINITY;
+  for (int k = lane(); k < n; k += 64) {
+    float x = v[k];
+    bad += !isfinite(x);
+    largest = fmaxf(largest, fabsf(x));
+    smallest = fminf(smallest, x);
+  }
+  bad = sum(bad);
+  largest = maxval(largest);
+  smallest = -maxval(-smallest);
+  if (!lane()) {
+    float *p = reinterpret_cast<float *>(a.ids + 32) + stage * 4;
+    p[0] = bad;
+    p[1] = largest;
+    p[2] = smallest;
+    p[3] = v[0];
+  }
+}
 __device__ void draft_norm_head(float *x, const H *w) {
   float m = 0;
   for (int j = lane(); j < 128; j += 64)
@@ -65,7 +87,17 @@ __device__ void conv_side(Row *r, int n, float *src, float *dst, const H *base, 
     float v = row(src, t)[j] * fp16(__half2float(base[side * 2 * D + j]) + delta[j / 16]);
     if (t)
       v += row(src, t - 1)[j] * fp16(__half2float(base[(side * 2 + 1) * D + j]) + delta[128 + j / 16]);
-    row(dst, t)[j] = fp16(v);
+    row(dst, t)[j] = side == 1 ? v : fp16(v);
+  }
+}
+// Keep the residual and output convolution in FP32. The trained draft grows
+// past 65504 in its fourth layer. Its GEMMs still use packed FP16 operands.
+__device__ void draft_output(const H *w, Row *r, float *input, int k, int n, bool scaled) {
+  for (int i = wave(); i < n * D; i += waves()) {
+    int t = i / D, j = i % D;
+    float v = dot(w + size_t(j) * k, row(input, t), k);
+    if (!lane())
+      r[t].result[j] = scaled ? v * r[t].sharedGate : v;
   }
 }
 __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
@@ -118,7 +150,7 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
           r[t].y[h * 128 + lane() + 64 * j] = fp16(out[j] / den);
       }
       sync(f, e);
-      linear(w[DO], r->y, r->result, D, D, n);
+      draft_output(w[DO], r, r->y, D, n, false);
     } else {
       linear(w[DGATE], r->x, r->a, D, 6144, n);
       linear(w[DUP], r->x, r->mix, D, 6144, n);
@@ -126,16 +158,28 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
       for (int i = tid(); i < n * 6144; i += nt()) {
         int j = i % 6144;
         Row &v = r[i / 6144];
-        v.a[j] = fp16(silu(v.a[j]) * v.mix[j]);
+        v.a[j] = silu(v.a[j]) * v.mix[j];
       }
       sync(f, e);
-      linear(w[DDOWN], r->a, r->result, 6144, D, n);
+      for (int t = wave(); t < n; t += waves()) {
+        float m = 0;
+        for (int k = lane(); k < 6144; k += 64)
+          m = fmaxf(m, fabsf(r[t].a[k]));
+        m = maxval(m);
+        float scale = m > 32768 ? exp2f(ceilf(log2f(m / 32768.f))) : 1;
+        if (!lane())
+          r[t].sharedGate = scale;
+        for (int k = lane(); k < 6144; k += 64)
+          r[t].a[k] = fp16(r[t].a[k] / scale);
+      }
+      sync(f, e);
+      draft_output(w[DDOWN], r, r->a, 6144, n, true);
     }
     sync(f, e);
     conv_side(r, n, r->result, r->x, base, 1);
     sync(f, e);
     for (int i = tid(); i < n * D; i += nt())
-      r[i / D].res[i % D] = fp16(r[i / D].res[i % D] + r[i / D].x[i % D]);
+      r[i / D].res[i % D] += r[i / D].x[i % D];
     sync(f, e);
   }
 }
@@ -205,23 +249,31 @@ extern "C" __global__ __launch_bounds__(256, 1) void qwen4_draft_propose(DraftRu
   for (int i = tid(); i < a.count * D; i += nt())
     a.r[i / D].res[i % D] = __half2float(a.emb[i]);
   sync(a.flags, e);
-  for (int i = 0; i < 5; i++)
+  draft_probe(a, a.r[1].res, D, 0);
+  for (int i = 0; i < 5; i++) {
     draft_layer(a, i, e);
+    draft_probe(a, a.r[1].res, D, i + 1);
+  }
   norm(a.r->res, a.r->x, a.model->finalNorm, D, 1, a.count, false);
   sync(a.flags, e);
   linear(a.model->project, a.r[1].x, a.r[1].lo, D, 256, a.count - 1);
   head(a.model->head, a.r + 1, a.count - 1, a.logits, nullptr, a.flags, e);
   sync(a.flags, e);
+  draft_probe(a, a.r[1].x, D, 6);
+  draft_probe(a, a.logits, Vocab, 7);
   candidates(a);
   sync(a.flags, e);
+  draft_probe(a, a.r[1].mid, 16, 8);
+  draft_probe(a, a.r[1].route, 16, 9);
   int prev = a.anchor;
   for (int t = 1; t < a.count; t++) {
     if (wave() < 16) {
       int k = wave(), id = int(a.r[t].mid[k]);
       float d = 0;
-      for (int j = lane(); j < 256; j += 64)
-        d = fmaf(__half2float(a.model->pred[size_t(prev) * 256 + j]) * a.r[t].lo[j],
-                 __half2float(a.model->succ[size_t(id) * 256 + j]), d);
+      if (id >= 0 && id < Vocab && prev >= 0 && prev < Vocab)
+        for (int j = lane(); j < 256; j += 64)
+          d = fmaf(__half2float(a.model->pred[size_t(prev) * 256 + j]) * a.r[t].lo[j],
+                   __half2float(a.model->succ[size_t(id) * 256 + j]), d);
       d = sum(d);
       if (!lane())
         a.r[t].route[k] += d;

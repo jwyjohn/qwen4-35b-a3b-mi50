@@ -20,14 +20,14 @@ type runArgs struct {
 	Start, Count, Capacity, Stride, First, End, LogitFrom                                          int32
 }
 type GPU struct {
-	d                         *kfd.Device
-	q                         *kfd.Queue
-	done                      *kfd.Signal
-	bandwidth, peak, rollback *kfd.Kernel
-	forward, blit, geometry   *kfd.Kernel
-	contextKV, propose        *kfd.Kernel
-	shape                     [6]uint64
-	groups                    uint32
+	d                                 *kfd.Device
+	q                                 *kfd.Queue
+	done                              *kfd.Signal
+	bandwidth, peak, rollback, repack *kfd.Kernel
+	forward, blit, geometry           *kfd.Kernel
+	contextKV, propose                *kfd.Kernel
+	shape                             [6]uint64
+	groups                            uint32
 }
 
 func OpenGPU() (*GPU, error) {
@@ -40,7 +40,7 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_geometry": &g.geometry, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
+	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
 		*out, err = p.KernelWithScratch(name)
 		if err != nil {
 			return nil, err
@@ -163,6 +163,35 @@ func (e *Engine) loadWeights(dir string) error {
 			e.addr[key] = dst.VA + uint64(e.Model.Tensors[key].Offset-begin)
 		}
 		keys = keys[count:]
+	}
+	// Reorder each 64-output panel on the device. Only one bounded transfer
+	// buffer is needed while changing from the portable on-disk layout.
+	scratch, err := e.d.Alloc(16<<20, kfd.VRAM)
+	if err != nil {
+		return err
+	}
+	for key, t := range e.Model.Tensors {
+		if t.Format != "w4g32" {
+			continue
+		}
+		width := t.Shape[len(t.Shape)-1]
+		rowBytes := uint64(width / 32 * 18)
+		rows := int(uint64(t.Size) / rowBytes)
+		chunk := int(scratch.Size/rowBytes) / 64 * 64
+		for first := 0; first < rows; first += chunk {
+			count := min(chunk, rows-first)
+			addr := e.addr[key] + uint64(first)*rowBytes
+			args := struct {
+				Src, Dst    uint64
+				Rows, Width int32
+			}{addr, scratch.VA, int32(count), int32(width)}
+			if err = dispatch(e.GPU, e.repack, e.groups*16, &args); err != nil {
+				return err
+			}
+			if err = e.copy(scratch.VA, addr, uint64(count)*rowBytes); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -339,7 +368,7 @@ func (e *Engine) target(ids []int32, logits int) error {
 	if err = dispatch(e.GPU, e.forward, e.groups, &arg); err != nil {
 		return err
 	}
-	if e.trace != nil {
+	if e.trace != nil && (e.Position < e.tile*2 || n <= 8 || e.Position%8192 == 0) {
 		e.reportTrace(n, time.Since(begin))
 	}
 	e.Position += n

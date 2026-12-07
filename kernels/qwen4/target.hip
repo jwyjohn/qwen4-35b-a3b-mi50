@@ -133,3 +133,30 @@ extern "C" __global__ void qwen4_rollback(Cache *cache, const H *snapshot, const
     cache->q[l].tail[slot * 128 + ch] = p >= start ? log[p - start].tail[l][ch] : tail[i];
   }
 }
+
+// Reorder G32 weights inside each 64-output panel once at load time. A byte
+// holds the same byte lane of two DOT4 operands, one in each nibble.
+extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width) {
+  int groups = width / 32;
+  for (int i = tid(); i < rows * groups; i += nt()) {
+    int out = i / groups, g = i % groups, lane = out % 64;
+    const uint8_t *p = src + size_t(i) * 18;
+    uint8_t *tile = dst + (size_t(out / 64) * groups + g) * 1152;
+    reinterpret_cast<uint16_t *>(tile)[lane] = *reinterpret_cast<const uint16_t *>(p);
+    uint4 result = {};
+    uint32_t words[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      uint32_t v = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        int a = 8 * j + k, b = a + 4;
+        uint32_t lo = (p[2 + a / 2] >> (4 * (a % 2))) & 15u, hi = (p[2 + b / 2] >> (4 * (b % 2))) & 15u;
+        v |= (lo | (hi << 4)) << (8 * k);
+      }
+      words[j] = v;
+    }
+    result = make_uint4(words[0], words[1], words[2], words[3]);
+    reinterpret_cast<uint4 *>(tile + 128)[lane] = result;
+  }
+}

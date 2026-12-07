@@ -8,6 +8,7 @@ import (
 	"inkling-2-mini/internal/tokenizer"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"inkling-2-mini/internal/model"
@@ -30,10 +31,12 @@ func run() error {
 	calibrate := flag.Bool("calibrate", false, "measure sustainable device bandwidth and arithmetic rate")
 	probe := flag.Bool("probe", false, "check the KFD queue and GPU ABI")
 	dir := flag.String("model", "models/qwen4-g32", "exported model directory")
+	suite := flag.String("bench", "", "directory with fixed math.json, gpqa.json and long.json input IDs")
 	input := flag.String("ids", "", "JSON array of input token IDs")
 	capacity := flag.Int("context", qwen4.MaxContext, "total input and output capacity")
 	tile := flag.Int("tile", 32, "prefill tile size")
 	limit := flag.Int("max-tokens", 64, "maximum generated tokens")
+	compare := flag.Int("compare-prefix", 0, "compare this many greedy output tokens with the serial target")
 	serial := flag.Bool("serial", false, "run the target-only reference")
 	cache := flag.Int("engram-cache-mib", 256, "host Engram cache size in MiB")
 	listen := flag.String("listen", "", "serve the OpenAI HTTP API at this address")
@@ -62,7 +65,7 @@ func run() error {
 		return err
 	}
 	req := model.Request{MaxTokens: *limit, Logprobs: -1}
-	if *listen == "" {
+	if *listen == "" && *suite == "" {
 		if *prompt != "" {
 			v, err := os.ReadFile(*prompt)
 			if err != nil {
@@ -102,25 +105,79 @@ func run() error {
 	if *listen != "" {
 		return http.ListenAndServe(*listen, server.NewQwen4(e, tok, *capacity).Handler())
 	}
+	if *suite != "" {
+		for _, test := range []struct {
+			name           string
+			limit, compare int
+		}{{"math", 192, *compare}, {"gpqa", 256, *compare}, {"long", 1024, 0}} {
+			data, err := os.ReadFile(filepath.Join(*suite, test.name+".json"))
+			if err != nil {
+				return err
+			}
+			req := model.Request{MaxTokens: test.limit, Logprobs: -1}
+			if err = json.Unmarshal(data, &req.Prompt); err != nil {
+				return err
+			}
+			if test.name == "long" && len(req.Prompt) != 327680 {
+				return fmt.Errorf("320K test requires 327680 input tokens")
+			}
+			fmt.Fprintln(os.Stderr, "request", test.name)
+			e.ResetCache()
+			if err := runRequest(e, tok, req, test.name, test.compare, *serial); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return runRequest(e, tok, req, "", *compare, *serial)
+}
+func runRequest(e *qwen4.Engine, tok *tokenizer.Tokenizer, req model.Request, name string, compare int, serial bool) error {
+	var reference []int32
+	if compare > 0 {
+		baseline := req
+		baseline.MaxTokens = min(compare, req.MaxTokens)
+		_, err := e.GenerateSerial(&baseline, func(s model.Step) bool { reference = append(reference, s.Token); return true })
+		if err != nil {
+			return err
+		}
+		e.ResetCache()
+	}
 	stream := tok.NewStream(false)
 	generate := e.Generate
-	if *serial {
+	if serial {
 		generate = e.GenerateSerial
 	}
 	enc := json.NewEncoder(os.Stdout)
+	var mismatch error
+	emitted := 0
 	res, err := generate(&req, func(s model.Step) bool {
-		return enc.Encode(map[string]any{"id": s.Token, "text": stream.Push(s.Token), "time_ns": time.Now().UnixNano()}) == nil
+		if emitted < len(reference) && reference[emitted] != s.Token {
+			mismatch = fmt.Errorf("speculative output differs at %d: got %d, target %d", emitted, s.Token, reference[emitted])
+			return false
+		}
+		emitted++
+		return enc.Encode(map[string]any{"case": name, "id": s.Token, "text": stream.Push(s.Token), "time_ns": time.Now().UnixNano()}) == nil
 	})
 	if err != nil {
 		return err
 	}
-	mem, err = e.Memory()
+	if mismatch != nil {
+		return mismatch
+	}
+	if emitted < len(reference) {
+		return fmt.Errorf("speculative output ended before serial prefix")
+	}
+	if len(reference) > 0 {
+		fmt.Fprintf(os.Stderr, "verified %d output tokens against the serial target\n", len(reference))
+	}
+	mem, err := e.Memory()
 	if err != nil {
 		return err
 	}
 	return enc.Encode(struct {
 		*model.Result
+		Case                                    string
 		Memory                                  qwen4.MemoryStats
 		EffectivePrefillTPS, EffectiveDecodeTPS float64
-	}{res, mem, rate(res.PromptTokens-res.CachedTokens, res.PrefillTime), rate(max(0, res.Output-1), res.DecodeTime)})
+	}{res, name, mem, rate(res.PromptTokens-res.CachedTokens, res.PrefillTime), rate(max(0, res.Output-1), res.DecodeTime)})
 }
