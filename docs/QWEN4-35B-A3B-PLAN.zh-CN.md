@@ -10,6 +10,20 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### 32K 起点的 QSA 索引与冷请求结果
+
+从 32K 起点起，长 prefill 块打包 FP16 查询和压缩键。每次实测处理 7,168 行。32K 起点的打分与选块从 8.08–8.22 降到 7.21–7.29 ms，64K 从 14.44–14.56 降到 12.63–12.74 ms，96K 从 21.09–21.24 降到 17.94–18.11 ms。每个起点核对 3,670,016 个选块 ID。结果逐项相同。
+
+| 冷请求 | 输入 / 输出 | 有效 prefill tok/s | 有效 decode tok/s | 接受 / 提议 |
+| --- | ---: | ---: | ---: | ---: |
+| MATH-500 | 76 / 104 | 638.78 | 179.91 | 77 / 133 |
+| GPQA-Diamond | 303 / 256 | 1,288.95 | 182.52 | 175 / 264 |
+| 长上下文 | 327,680 / 1,024 | 2,134.90 | 126.36 | 580 / 997 |
+
+此次冷测同时启用提前打包、专家起始地址调整和新的验证宽度策略。长请求的 prefill 和 decode 分别用时 153.49、8.10 秒，达到冻结上限的 37.12% 和 30.16%。Prefill 中 GDN 占 43.83 秒，QSA 占 39.20 秒，W4 专家占 37.88 秒。QSA 索引从 12.86 降至 12.52 秒。Decode 中 W4 专家占 1.47 秒，残差混合占 1.32 秒。DFlash2 验证 443 轮。显存采样峰值为 29,620.14 MiB，主机可用内存最低为 7.92 GiB。
+
+三条请求的前缀复用均为零。全部 1,384 个输出 ID 和文本与上一版相同。数学题答对。物理题仍选 C，标准答案为 D。长请求依次取回 amber、cobalt、orchid。记录在 `models/qwen4-bench/dense-g32-early-index-panels/`。
+
 ### 路由专家在显存中的起始地址
 
 相邻 W4 专家之间留出 128 字节。全部 72 个矩阵共增加 2.25 MiB。加载器每次读取最多 16 MiB，直接重排到最终地址。磁盘权重包沿用原格式。该布局参考了 Vega 上量化矩阵步长对 HBM 访问的影响。[gfx906 权重布局实现](https://github.com/sixvolts/llamacpp-gfx906-furnace/blob/9e48825174260fe90190fbfeb80db46e024bcfe9/ggml/src/ggml-cuda/repack-gcn.cuh)

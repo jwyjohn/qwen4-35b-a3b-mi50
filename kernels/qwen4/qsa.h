@@ -234,7 +234,7 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   constexpr bool packedIndex = false;
 #else
   int lastGroups = (run.start + n) / 4;
-  bool packedIndex = run.start >= 131072 && n >= 1024 && (lastGroups + 127) / 128 <= n * 2;
+  bool packedIndex = run.start >= 32768 && n >= 1024 && (lastGroups + 127) / 128 <= n * 2;
   if (packedIndex) {
     pack_index_keys(r, cache.index, lastGroups);
     pack_index_queries(r, n);
