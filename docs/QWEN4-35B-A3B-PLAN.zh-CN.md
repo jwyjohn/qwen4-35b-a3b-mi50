@@ -10,6 +10,10 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### GPU 描述符的字节范围
+
+共享复制内核对已对齐的完整 16 字节段使用向量读写。尾段和未对齐地址按有效字节复制。GPU 测试覆盖 344 字节描述符、偏移 24 的 8 字节写入、源和目标均未对齐的 73 字节写入、空复制及整页复制。逐字节检查目标缓冲及边界。DFlash2 状态回滚测试通过。在总容量为 83 的引擎上运行原 MATH 请求，76 个输入和 7 个输出占满容量，7 个输出全部通过串行对照。
+
 ### QSA 的四位置 KV 布局和两至三行的专家验证
 
 目标 KV 按四个位置、一个 KV 头和 64 个通道存放。K 和 V 使用 INT8。每个位置保留原有的 FP16 尺度。容量向上对齐到四个位置。在 320K 前缀后单独处理 1,024 个查询，QSA 注意力从 6.531、6.576 毫秒降至 6.403 毫秒。全部 4,194,304 个输出值逐字节相同。该改动沿用原有的写入和读取内核。[FlashInfer KV 布局](https://docs.flashinfer.ai/tutorials/kv_layout.html)

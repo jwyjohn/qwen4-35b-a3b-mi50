@@ -228,6 +228,9 @@ func dispatch[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) error {
 	return g.q.Wait(g.done, 10*time.Minute)
 }
 func (g *GPU) copy(src, dst, size uint64) error {
+	if size == 0 {
+		return nil
+	}
 	arg := [3]uint64{src, dst, size}
 	return dispatch(g, g.blit, uint32((size+4095)/4096), &arg)
 }

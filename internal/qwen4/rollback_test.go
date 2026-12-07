@@ -9,6 +9,36 @@ import (
 	"unsafe"
 )
 
+// Device descriptors can end on an eight-byte boundary inside a buffer.
+func testDeviceCopyRange(t *testing.T, g *GPU) {
+	b, err := g.d.Alloc(3*4096, kfd.GTT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := b.Bytes()
+	for i := range data[:4096] {
+		data[i] = byte(11*i + 37)
+	}
+	for _, tc := range []struct{ src, dst, size int }{{0, 0, 344}, {0, 24, 8}, {3, 5, 73}, {0, 0, 0}, {0, 0, 4096}} {
+		dst := data[4096:]
+		for i := range dst {
+			dst[i] = 0xcc
+		}
+		if err := g.copy(b.VA+uint64(tc.src), b.VA+4096+uint64(tc.dst), uint64(tc.size)); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range dst {
+			want := byte(0xcc)
+			if i >= tc.dst && i < tc.dst+tc.size {
+				want = data[tc.src+i-tc.dst]
+			}
+			if v != want {
+				t.Fatalf("copy %+v changed byte %d to %x, want %x", tc, i, v, want)
+			}
+		}
+	}
+}
+
 // Check a rejected block across the 3-, 4- and 9-position ring boundaries.
 // The test runs on the same KFD code object as the server.
 func TestDeviceRollback(t *testing.T) {
@@ -20,6 +50,7 @@ func TestDeviceRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
+	t.Run("CopyRange", func(t *testing.T) { testDeviceCopyRange(t, g) })
 	alloc := func(n uint64) *kfd.Buffer {
 		b, err := g.d.Alloc(n, kfd.GTT)
 		if err != nil {
