@@ -701,6 +701,43 @@ __device__ __noinline__ void stage_gdn_projection(const Layer &layer, Run &run) 
   small_projection<D, 32>(layer.w[GB], run.r->panelInput, run.r->beta, run.count);
 }
 
+// One block gates and quantizes one row. Keep the FP16 values in registers
+// until all four waves have contributed to the row scale.
+__device__ __noinline__ void quantize_gdn_output(const Layer &layer, Run &run) {
+  constexpr int perWave = 32 / NW;
+  const int waveId = threadIdx.x / 64, laneId = lane(), k = laneId * 2;
+  float2 norm = __half22float2(*reinterpret_cast<const __half2 *>(layer.w[GN] + k));
+  for (int t = blockIdx.x; t < run.count; t += gridDim.x) {
+    Row &row = run.r[t];
+    uint32_t packed[perWave];
+    float peak = 0;
+#pragma unroll 2
+    for (int group = 0; group < perWave; group++) {
+      int head = group * NW + waveId;
+      const auto &block = reinterpret_cast<const GDNBlock *>(run.scores)[(head / 2) * run.count + t];
+      const float *values = block.v + (head % 2) * 128;
+      float rms = fmaf(values[laneId], values[laneId], 0.f);
+      rms = fmaf(values[laneId + 64], values[laneId + 64], rms);
+      float inv = rsqrtf(sum(rms) / 128 + 1e-6f);
+      float2 z = __half22float2(*reinterpret_cast<const __half2 *>(row.projectedGDN + 8192 + head * 128 + k));
+      float2 v = *reinterpret_cast<const float2 *>(values + k);
+      float a = fp16(v.x * inv * norm.x * sig(z.x)), b = fp16(v.y * inv * norm.y * sig(z.y));
+      peak = fmaxf(peak, fmaxf(fabsf(a), fabsf(b)));
+      packed[group] = halfPair(a, b);
+    }
+    float scale = block_maximum(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+    if (!threadIdx.x)
+      row.denseScale = scale;
+#pragma unroll
+    for (int group = 0; group < perWave; group++) {
+      int head = group * NW + waveId;
+      float2 v = __half22float2(*reinterpret_cast<const __half2 *>(&packed[group]));
+      reinterpret_cast<uint16_t *>(row.denseInput + head * 128)[laneId] =
+          quantized_byte(v.x, inv) | (uint16_t(quantized_byte(v.y, inv)) << 8);
+    }
+    __syncthreads();
+  }
+}
 template <bool Pause = false, bool Resume = false, bool ProjectionReady = false>
 __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
@@ -794,27 +831,33 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     sync(f, e);
   }
   mark_stage(run, layer, 2);
-  for (int i = wave(); i < n * 32; i += waves()) {
-    Row &a = r[i / 32];
-    int head = (i % 32) * 128;
-    const float *values = a.c + head;
-    if (packed)
-      values = reinterpret_cast<const GDNBlock *>(run.scores)[(i % 32 / 2) * n + i / 32].v + (i % 2) * 128;
-    float v = 0;
-    for (int k = lane(); k < 128; k += 64)
-      v = fmaf(values[k], values[k], v);
-    float inv = rsqrtf(sum(v) / 128 + 1e-6f);
-    int k = lane() * 2;
-    float z0 = ProjectionReady ? __half2float(a.projectedGDN[8192 + head + k]) : a.b[head + k];
-    float z1 = ProjectionReady ? __half2float(a.projectedGDN[8192 + head + k + 1]) : a.b[head + k + 1];
-    float x = fp16(values[k] * inv * __half2float(l.w[GN][k]) * sig(z0));
-    float y = fp16(values[k + 1] * inv * __half2float(l.w[GN][k + 1]) * sig(z1));
-    a.panelInput[(head + k) / 2] = halfPair(x, y);
+  if (ProjectionReady && packed && n >= 512 && dense_w4(l.w[GOUT])) {
+    quantize_gdn_output(l, run);
+    sync(f, e);
+    mark_stage(run, layer, 3);
+  } else {
+    for (int i = wave(); i < n * 32; i += waves()) {
+      Row &a = r[i / 32];
+      int head = (i % 32) * 128;
+      const float *values = a.c + head;
+      if (packed)
+        values = reinterpret_cast<const GDNBlock *>(run.scores)[(i % 32 / 2) * n + i / 32].v + (i % 2) * 128;
+      float v = 0;
+      for (int k = lane(); k < 128; k += 64)
+        v = fmaf(values[k], values[k], v);
+      float inv = rsqrtf(sum(v) / 128 + 1e-6f);
+      int k = lane() * 2;
+      float z0 = ProjectionReady ? __half2float(a.projectedGDN[8192 + head + k]) : a.b[head + k];
+      float z1 = ProjectionReady ? __half2float(a.projectedGDN[8192 + head + k + 1]) : a.b[head + k + 1];
+      float x = fp16(values[k] * inv * __half2float(l.w[GN][k]) * sig(z0));
+      float y = fp16(values[k + 1] * inv * __half2float(l.w[GN][k + 1]) * sig(z1));
+      a.panelInput[(head + k) / 2] = halfPair(x, y);
+    }
+    sync(f, e);
+    mark_stage(run, layer, 3);
+    if (dense_w4(l.w[GOUT]))
+      prepare_dense<4096>(r, r->panelInput, n, f, e);
   }
-  sync(f, e);
-  mark_stage(run, layer, 3);
-  if (dense_w4(l.w[GOUT]))
-    prepare_dense<4096>(r, r->panelInput, n, f, e);
   target_projection<4096, D>(l.w[GOUT], r, r->panelInput, r->result, n);
   sync(f, e);
 }
