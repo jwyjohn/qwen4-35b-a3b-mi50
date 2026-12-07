@@ -453,6 +453,23 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 			e.Close()
 		}
 	}()
+	// Reserving GWS updates the live queue. Do this before weights and caches
+	// fill VRAM so the command processor can remap the ring.
+	if g.gws.verify[2] != nil {
+		if first, allocErr := g.q.AllocateGWS(); allocErr == nil && first == 0 {
+			limit := g.targetGroups - 1
+			if err = dispatch(g, g.initGWS, 1, &limit); err != nil {
+				return nil, fmt.Errorf("initialize verifier barrier: %w", err)
+			}
+			// The counter is initialized for the target grid. A different draft
+			// grid continues to use its independent software barrier.
+			if g.draftGroups != g.targetGroups {
+				g.gws.propose, g.gws.contextKV = g.propose, g.contextKV
+			}
+			g.residentKernels = g.gws
+			g.hardwareVerifier = true
+		}
+	}
 	e.embedding, err = os.Open(filepath.Join(dir, "embedding.bin"))
 	if err != nil {
 		return nil, err
@@ -588,21 +605,6 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	}
 	if err = e.initDraft(); err != nil {
 		return nil, err
-	}
-	if g.gws.verify[2] != nil {
-		if first, allocErr := g.q.AllocateGWS(); allocErr == nil && first == 0 {
-			limit := g.targetGroups - 1
-			if err = dispatch(g, g.initGWS, 1, &limit); err != nil {
-				return nil, fmt.Errorf("initialize verifier barrier: %w", err)
-			}
-			// The counter is initialized for the target grid. A different draft
-			// grid continues to use its independent software barrier.
-			if g.draftGroups != g.targetGroups {
-				g.gws.propose, g.gws.contextKV = g.propose, g.contextKV
-			}
-			g.residentKernels = g.gws
-			g.hardwareVerifier = true
-		}
 	}
 	ok = true
 	return e, nil
