@@ -7,6 +7,9 @@ namespace q4 {
 #if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
 #define Q4_SHORT_NORM __noinline__
 #define Q4_SHORT_HC __forceinline__
+#elif QWEN4_VERIFY_ROWS == 4
+#define Q4_SHORT_NORM
+#define Q4_SHORT_HC __forceinline__
 #else
 #define Q4_SHORT_NORM
 #define Q4_SHORT_HC
@@ -218,7 +221,7 @@ __device__ Q4_SHORT_HC void hc(const Layer &l, Row *r, int n, int base, bool inj
   if (quantized) {
     prepare_dense<4 * D>(r, control, n, f, e);
     if (!splitControls || blockIdx.x < downGroups) {
-#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+#if QWEN4_VERIFY_ROWS >= 2 && QWEN4_VERIFY_ROWS <= 4
       dense_short<QWEN4_VERIFY_ROWS, 4, false, DenseOutput::ControlActivation>(
           dense_bytes(l.w[base + 1]), r, nullptr, 4 * D, 256, n, 0);
 #else
@@ -235,7 +238,7 @@ __device__ Q4_SHORT_HC void hc(const Layer &l, Row *r, int n, int base, bool inj
     target_projection<4 * D, 4>(l.w[base + 3], r, control, r->inject, n);
   }
   sync(f, e);
-#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+#if QWEN4_VERIFY_ROWS >= 2 && QWEN4_VERIFY_ROWS <= 4
   const bool activated = quantized;
 #else
   constexpr bool activated = false;
