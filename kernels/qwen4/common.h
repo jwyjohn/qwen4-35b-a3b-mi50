@@ -25,16 +25,24 @@ struct Layer {
 // Each request tile owns these rows. All long-lived tensors live outside the tile.
 struct alignas(16) Row {
   float res[8192];
-  float lo[256], inject[4], x[D], result[D];
-  float a[8192], b[4096];
-  // Attention consumes the value projection before it writes the head output.
+  float lo[256], inject[4];
   union {
-    float c[4096], y[4096];
+    float x[D];
+    // The draft consumes its input before it writes keys and values.
+    struct {
+      float draftKey[256], draftValue[256];
+    };
+  };
+  float result[D];
+  union {
+    float a[8192];
+    struct {
+      float sg[512], su[512], so[D];
+    };
   };
   float alpha[32], beta[32], idx[640];
   float route[256], ew[8], sharedGate;
-  alignas(16) float sg[512], su[512], so[D];
-  int ids[8];
+  alignas(16) int ids[8];
   // Residual mixing, routed experts, and attention reductions use disjoint phases.
   union {
     struct {
@@ -45,14 +53,23 @@ struct alignas(16) Row {
       float mix[8192];
     };
     struct {
-      float gu[8 * 1024], mid[8 * 512], expert[8 * D];
+      float gu[8 * 1024];
+      union {
+        float mid[8 * 512], b[4096];
+      };
+      float expert[8 * D];
     };
-    float partial[16 * 6 * 258];
+    struct {
+      float partial[16 * 6 * 258];
+      union {
+        float c[4096], y[4096];
+      };
+    };
   };
   float xScale, midScale[8];
   alignas(16) int8_t qx[D], qm[8 * 512];
   alignas(16) uint32_t aux[5 * D / 2];
-  alignas(16) uint32_t panelInput[5120];
+  alignas(16) uint32_t panelInput[6144 / 2];
 };
 struct QCache {
   int8_t *kv;

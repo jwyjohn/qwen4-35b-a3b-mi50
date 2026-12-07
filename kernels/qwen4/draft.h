@@ -59,18 +59,18 @@ __device__ void draft_norm_head(float *x, const H *w) {
 __device__ void draft_kv(DraftRun &a, int layer, bool persist, uint32_t &e) {
   Row *r = a.r;
   const H *const *w = a.model->w[layer];
-  linear_panel<D, 256>(w[DK], r->panelInput, r->b, a.count);
-  linear_panel<D, 256>(w[DV], r->panelInput, r->c, a.count);
+  linear_panel<D, 256>(w[DK], r->panelInput, r->draftKey, a.count);
+  linear_panel<D, 256>(w[DV], r->panelInput, r->draftValue, a.count);
   sync(a.flags, e);
   for (int i = wave(); i < a.count * 2; i += waves()) {
-    float *v = r[i / 2].b + (i % 2) * 128;
+    float *v = r[i / 2].draftKey + (i % 2) * 128;
     draft_norm_head(v, w[DKN]);
     rope(v, 128, a.start + i / 2);
   }
   sync(a.flags, e);
   for (int i = wave(); i < a.count * 8; i += waves()) {
     int t = i / 8, k = i % 8, j = lane();
-    float *v = (k < 4 ? r[t].b : r[t].c) + (k % 4) * 64;
+    float *v = (k < 4 ? r[t].draftKey : r[t].draftValue) + (k % 4) * 64;
     float s = fp16(maxval(fabsf(v[j])) / 127.f);
     int8_t code = s ? int8_t(rintf(fminf(127.f, fmaxf(-127.f, v[j] / s)))) : 0;
     if (persist) {
@@ -151,8 +151,8 @@ __device__ void tiled_draft_attention(DraftRun &a, int layer) {
         auto &r = a.r[p - a.start];
 #pragma unroll
         for (int j = 0; j < width; j++) {
-          d = fmaf(q[j], r.b[headBase + dim + j], d);
-          val[key][dim + j] = r.c[headBase + dim + j];
+          d = fmaf(q[j], r.draftKey[headBase + dim + j], d);
+          val[key][dim + j] = r.draftValue[headBase + dim + j];
         }
       } else {
 #pragma unroll
@@ -244,8 +244,8 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
                 k[j] = float(a.kv[ix]) * __half2float(a.scales[ix / 64]);
                 v[j] = float(a.kv[ix + 256]) * __half2float(a.scales[(ix + 256) / 64]);
               } else {
-                k[j] = r[p - a.start].b[c];
-                v[j] = r[p - a.start].c[c];
+                k[j] = r[p - a.start].draftKey[c];
+                v[j] = r[p - a.start].draftValue[c];
               }
             }
             float d = sum(q0 * k[0] + q1 * k[1]) * rsqrtf(128.f);

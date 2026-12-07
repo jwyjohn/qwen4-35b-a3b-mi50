@@ -473,7 +473,7 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4 + 2] = __builtin_amdgcn_s_memrealtime();
   if (wide && high) {
-    pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
+    pack_input(r->mid, reinterpret_cast<uint32_t *>(r->gu), 8 * 512, n, f, e);
     if (n >= 2048)
       wide_fp16<true, 64>(l.w[DOWN], r, plan);
     else if (n >= 1024)
@@ -493,7 +493,7 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   else if (!high)
     panel_projection<true>(l, r, n, plan);
   else {
-    pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
+    pack_input(r->mid, reinterpret_cast<uint32_t *>(r->gu), 8 * 512, n, f, e);
     if (n <= 4)
       panel_projection<true, true, true>(l, r, n, plan);
     else

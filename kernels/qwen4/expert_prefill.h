@@ -127,7 +127,7 @@ __device__ __noinline__ void wide_fp16(const H *matrix, Row *rows, const int *pl
     auto wp = fp16_panel(matrix, g.expert * N + column0 + loadColumn, K, 4) + weightStripe * 16;
     int pair = g.pairs[min(loadRow, g.used - 1)];
     const Row &src = rows[pair / 8];
-    auto input = Down ? reinterpret_cast<const uint32_t *>(src.b) + (pair % 8) * (K / 2) : src.panelInput;
+    auto input = Down ? reinterpret_cast<const uint32_t *>(src.gu) + (pair % 8) * (K / 2) : src.panelInput;
     auto xp = reinterpret_cast<const uint4 *>(input) + inputStripe;
     float acc[Rows / 16][8] = {};
     uint4 weight0 = wp[0], weight1 = wp[8 * K], nextInput;

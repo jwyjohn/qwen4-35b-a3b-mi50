@@ -153,7 +153,7 @@ __device__ void expert_fp16(const H *w, Row *r, int expert, const int (&pairs)[W
       x[t] = reinterpret_cast<const uint4 *>(workgroup_scratch()) + (Down ? p * (K / 8) : (p / 8) * (K / 8));
     else
       x[t] = reinterpret_cast<const uint4 *>(
-          Down ? reinterpret_cast<const uint32_t *>(v.b) + (p % 8) * (K / 2) : v.panelInput);
+          Down ? reinterpret_cast<const uint32_t *>(v.gu) + (p % 8) * (K / 2) : v.panelInput);
   }
   float acc[Width] = {};
   for (int k = lane() / Cols; k < K / 8; k += 64 / Cols) {
@@ -284,7 +284,7 @@ __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan)
       Row &v = r[i / vectors];
       const uint4 *src;
       if constexpr (High)
-        src = Down ? reinterpret_cast<const uint4 *>(v.b) : reinterpret_cast<const uint4 *>(v.panelInput);
+        src = Down ? reinterpret_cast<const uint4 *>(v.gu) : reinterpret_cast<const uint4 *>(v.panelInput);
       else
         src = reinterpret_cast<const uint4 *>(Down ? v.qm : v.qx);
       dst[i] = src[i % vectors];

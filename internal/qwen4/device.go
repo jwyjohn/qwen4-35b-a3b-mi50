@@ -370,7 +370,7 @@ func (e *Engine) descriptor(words []uint64) (uint64, error) {
 	return b.VA, nil
 }
 func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
-	if tile < 8 || tile > 6144 || capacity < tile || capacity > MaxContext {
+	if tile < 8 || tile > 7168 || capacity < tile || capacity > MaxContext {
 		return nil, fmt.Errorf("invalid tile or context capacity")
 	}
 	p, err := ReadPack(dir)
