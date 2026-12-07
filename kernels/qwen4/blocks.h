@@ -78,7 +78,8 @@ __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int coun
     // Each wave quantizes a complete 256-channel input in its own workgroup.
     // All four residual streams then read the same codes and scale from LDS.
     for (int t = stream; t < count; t += 4) {
-      uint2 raw = reinterpret_cast<const uint2 *>(rows[t].panelInput)[lane()];
+      // Other workgroups can already be writing the projected panelInput.
+      uint2 raw = reinterpret_cast<const uint2 *>(rows[t].mix)[lane()];
       auto lo = __half22float2(*reinterpret_cast<const __half2 *>(&raw.x));
       auto hi = __half22float2(*reinterpret_cast<const __half2 *>(&raw.y));
       float peak = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
@@ -216,8 +217,14 @@ __device__ Q4_SHORT_HC void hc(const Layer &l, Row *r, int n, int base, bool inj
 #endif
   if (quantized) {
     prepare_dense<4 * D>(r, control, n, f, e);
-    if (!splitControls || blockIdx.x < downGroups)
+    if (!splitControls || blockIdx.x < downGroups) {
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+      dense_short<QWEN4_VERIFY_ROWS, 4, false, DenseOutput::ControlActivation>(
+          dense_bytes(l.w[base + 1]), r, nullptr, 4 * D, 256, n, 0);
+#else
       dense_project(l.w[base + 1], r, r->a, 4 * D, 256, n);
+#endif
+    }
   } else {
     control_down(l.w[base + 1], r, n, compactFirst);
   }
@@ -228,25 +235,35 @@ __device__ Q4_SHORT_HC void hc(const Layer &l, Row *r, int n, int base, bool inj
     target_projection<4 * D, 4>(l.w[base + 3], r, control, r->inject, n);
   }
   sync(f, e);
-  for (int i = tid(); i < n * 128; i += nt()) {
-    Row &v = r[i / 128];
-    int j = 2 * (i % 128);
-    float lo = 0, hi = 0;
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+  const bool activated = quantized;
+#else
+  constexpr bool activated = false;
+#endif
+  if (!activated) {
+    for (int i = tid(); i < n * 128; i += nt()) {
+      Row &v = r[i / 128];
+      int j = 2 * (i % 128);
+      float lo = 0, hi = 0;
 #pragma unroll
-    for (int p = 0; p < (quantized ? 1 : control_splits(n)); p++) {
-      lo += v.a[p * 256 + j];
-      hi += v.a[p * 256 + j + 1];
+      for (int p = 0; p < (quantized ? 1 : control_splits(n)); p++) {
+        lo += v.a[p * 256 + j];
+        hi += v.a[p * 256 + j + 1];
+      }
+      float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
+      if (n <= 8 || (!quantized && (n >= 1024 || compactFirst)))
+        reinterpret_cast<uint32_t *>(v.mix)[j / 2] = halfPair(x, y);
+      else
+        v.panelInput[j / 2] = halfPair(x, y);
     }
-    float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
-    if (!quantized && (n <= 8 || n >= 1024 || compactFirst))
-      reinterpret_cast<uint32_t *>(v.mix)[j / 2] = halfPair(x, y);
-    else
-      v.panelInput[j / 2] = halfPair(x, y);
   }
   if (inject)
     for (int i = tid(); i < n * 4; i += nt())
       r[i / 4].inject[i % 4] = fp16(2 * sig(.25f * r[i / 4].inject[i % 4]));
-  sync(f, e);
+  // The down projection publishes its packed activation at the preceding
+  // grid barrier. Injection weights are consumed after the up projection.
+  if (!activated)
+    sync(f, e);
   if (n <= 8) {
     if (quantized)
       short_control_up<true>(l.w[base + 2], r, n);
@@ -821,8 +838,8 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
 #if QWEN4_VERIFY_ROWS == 2
       if (dense_w4(l.w[GQKV])) {
         // QKV and Z each have 128 panels. Place their final eight panels on separate workgroups.
-        dense_short<2, 64, false, false, 8>(dense_bytes(l.w[GQKV]), r, r->a, D, 8192, n, 0);
-        dense_short<2, 32, false, false, 24, 2>(dense_bytes(l.w[GZ]), r, r->b, D, 4096, n, 0);
+        dense_short<2, 64, false, DenseOutput::Projection, 8>(dense_bytes(l.w[GQKV]), r, r->a, D, 8192, n, 0);
+        dense_short<2, 32, false, DenseOutput::Projection, 24, 2>(dense_bytes(l.w[GZ]), r, r->b, D, 4096, n, 0);
       } else
 #elif QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
       if (dense_w4(l.w[GQKV]))

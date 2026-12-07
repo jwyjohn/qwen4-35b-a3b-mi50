@@ -150,11 +150,14 @@ __device__ __forceinline__ float scaled_half(float value, float scale) {
 }
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
-template <int Width, int Columns, bool Listed = false, bool Greedy = false, int GroupOffset = 0,
+enum class DenseOutput { Projection, Winner, ControlActivation };
+template <int Width, int Columns, bool Listed = false, DenseOutput Output = DenseOutput::Projection, int GroupOffset = 0,
           int LocalParts = Columns == 64 ? 2 : 1>
 __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
                                         const int *selected = nullptr) {
   // A verifier block has up to eight rows. One lane tracks one vocabulary column per row.
+  constexpr bool Greedy = Output == DenseOutput::Winner;
+  static_assert(Output != DenseOutput::ControlActivation || (!Listed && Columns == 4));
   static_assert(!Greedy || ((Columns == 32 || (Columns == 64 && Width == 2)) && Width <= 8 && !Listed));
   float best = -INFINITY;
   int winner = Vocab;
@@ -240,6 +243,9 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
             best = value;
             winner = output;
           }
+        } else if constexpr (Output == DenseOutput::ControlActivation) {
+          float down = scaled_half(sum, scale);
+          reinterpret_cast<H *>(r[t0 + t].mix)[output] = H(silu(.25f * down));
         } else if (stride)
           out[(t0 + t) * stride + output] = sum * scale;
         else
@@ -414,9 +420,8 @@ struct ControlMixOperands {
       x += norm.x * sig(fp16(controls[2 * stream] * sc));
       y += norm.y * sig(fp16(controls[2 * stream + 1] * sc));
     }
-    v.x[k] = fp16(x * .25f);
-    v.x[k + 1] = fp16(y * .25f);
-    v.panelInput[k / 2] = halfPair(v.x[k], v.x[k + 1]);
+    // The next W4 projection quantizes this packed FP16 input.
+    v.panelInput[k / 2] = halfPair(fp16(x * .25f), fp16(y * .25f));
   }
 };
 

@@ -127,11 +127,11 @@ __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uin
     if (winners) {
       const auto *weights = dense_bytes(w);
       if (n == 1)
-        dense_short<1, 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
+        dense_short<1, 32, false, DenseOutput::Winner>(weights, r, logits, D, Vocab, n, Vocab);
       else if (n <= 4)
-        dense_short<verifier_width(4), verifier_width(4) == 2 ? 64 : 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
+        dense_short<verifier_width(4), verifier_width(4) == 2 ? 64 : 32, false, DenseOutput::Winner>(weights, r, logits, D, Vocab, n, Vocab);
       else
-        dense_short<verifier_width(8), 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
+        dense_short<verifier_width(8), 32, false, DenseOutput::Winner>(weights, r, logits, D, Vocab, n, Vocab);
       sync(f, e);
       reduce_head_winners(r, n, gridDim.x, winners);
     } else {
