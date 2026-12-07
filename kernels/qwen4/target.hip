@@ -16,11 +16,9 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
 }
 
 #endif
-extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
-#ifdef QWEN4_VERIFY_ROWS
-  if (run.count != QWEN4_VERIFY_ROWS || (run.logitFrom != 0 && run.logitFrom != run.count))
-    return;
-#endif
+// A long prefill span resumes at a QSA output and ends at the next QSA selection.
+// The short target completes every layer in one dispatch.
+template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
   Row *r = run.r;
   uint32_t epoch = initial_epoch(run.barrier);
   if (run.first == 0) {
@@ -32,30 +30,39 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
   }
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
-    if (run.ticks && !tid())
-      run.ticks[i * 6] = __builtin_amdgcn_s_memrealtime();
-    if (i == 1)
-      engram(layer, run, epoch);
-    hc(layer, r, run.count, HN1, true, run.barrier, epoch);
-    if (run.ticks && !tid())
-      run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
-    if (i >= 20 && i <= 36 && i % 4 == 0) {
-      int tap = (i - 20) / 4;
-      for (int j = tid(); j < run.count * D; j += nt())
-        r[j / D].aux[tap * D + j % D] = r[j / D].x[j % D];
-      sync(run.barrier, epoch);
+    if (Span && i == run.first && i % 4 == 3) {
+      qsa_output(layer, run, i, epoch);
+    } else {
+      if (run.ticks && !tid())
+        run.ticks[i * 6] = __builtin_amdgcn_s_memrealtime();
+      if (i == 1)
+        engram(layer, run, epoch);
+      hc(layer, r, run.count, HN1, true, run.barrier, epoch);
+      if (run.ticks && !tid())
+        run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
+      if (i >= 20 && i <= 36 && i % 4 == 0) {
+        int tap = (i - 20) / 4;
+        for (int j = tid(); j < run.count * D; j += nt())
+          r[j / D].aux[tap * D + j % D] = r[j / D].x[j % D];
+        sync(run.barrier, epoch);
+      }
+      if (i % 4 == 3) {
+        qsa_prepare(layer, run, i, epoch);
+        if constexpr (Span)
+          return;
+        qsa_attention(run, i, epoch);
+        qsa_output(layer, run, i, epoch);
+      } else {
+        gdn(layer, run, i, epoch);
+      }
     }
-    if (i % 4 == 3)
-      qsa(layer, run, i, epoch);
-    else
-      gdn(layer, run, i, epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 2] = __builtin_amdgcn_s_memrealtime();
     inject(r, run.count, run.barrier, epoch);
     hc(layer, r, run.count, HN2, true, run.barrier, epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 3] = __builtin_amdgcn_s_memrealtime();
-    moe(layer,run,i,epoch);
+    moe(layer, run, i, epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 4] = __builtin_amdgcn_s_memrealtime();
     inject(r, run.count, run.barrier, epoch);
@@ -69,6 +76,23 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
     head(run.target->head, out, count, run.logits, run.winners, run.barrier, epoch);
   }
 }
+
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
+#ifdef QWEN4_VERIFY_ROWS
+  if (run.count != QWEN4_VERIFY_ROWS || (run.logitFrom != 0 && run.logitFrom != run.count))
+    return;
+#endif
+  forward_layers<false>(run);
+}
+#ifndef QWEN4_VERIFY_ROWS
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run) {
+  forward_layers<true>(run);
+}
+// This pass has no grid-wide barrier. All (query, KV-head) jobs are independent.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_sparse_prefill(Run run) {
+  prefill_attention(run, run.cache->q[run.first / 4]);
+}
+#endif
 
 #ifndef QWEN4_VERIFY_ROWS
 #include "draft.h"

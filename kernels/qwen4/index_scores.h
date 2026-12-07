@@ -4,7 +4,7 @@ namespace q4 {
 // Four query heads share the same compressed keys. Each lane accumulates
 // a rectangle of scores in registers before applying the per-head ReLU.
 template <int Queries, int Keys, int Depth>
-__device__ void tiled_index_scores(Run &run, const H *keys, int groups) {
+__device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int groups) {
   constexpr int qr = Queries / 16, kc = Keys / 16;
   static_assert((Depth / 2) * (4 * Queries + Keys) * sizeof(uint32_t) <= 32768);
   auto kt = reinterpret_cast<uint32_t (*)[Keys]>(workgroup_scratch());

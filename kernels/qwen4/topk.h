@@ -128,7 +128,7 @@ __device__ void filtered_pivots(Run &run, int parts, uint32_t &epoch) {
 // Thirty-two workgroups can select blocks for one decode row. The shared
 // histograms merge into a 256-bin radix one byte at a time. Final offsets
 // preserve block order within the two sets of strictly greater and equal keys.
-__device__ void distributed_topk(Run &run, uint32_t &epoch) {
+__device__ __noinline__ void distributed_topk(Run &run, uint32_t &epoch) {
   verifier_rows(run.count);
   int parts = min(32, max(1, (run.start + run.count + 4095) / 4096));
   int lid = threadIdx.x, wid = lid / 64;

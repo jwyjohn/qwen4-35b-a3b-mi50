@@ -88,7 +88,7 @@ __device__ void select_blocks(Run &run) {
     __syncthreads();
   }
 }
-__device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
+__device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch) {
   verifier_rows(run.count);
   int n = run.count;
   Row *r = run.r;
@@ -190,6 +190,13 @@ __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
     sync(f, epoch);
   }
   mark_stage(run, layer, 2);
+}
+__device__ void qsa_attention(Run &run, int layer, uint32_t &epoch) {
+  verifier_rows(run.count);
+  int n = run.count;
+  Row *r = run.r;
+  auto f = run.barrier;
+  QCache cache = run.cache->q[layer / 4];
   // Keep the same six partials for the serial target and for every verifier width.
   int shards = n < 16 ? 6 : 1;
   if (shards == 6)
@@ -221,6 +228,12 @@ __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
   }
 
   sync(f, epoch);
+}
+__device__ void qsa_output(const Layer &l, Run &run, int layer, uint32_t &epoch) {
+  verifier_rows(run.count);
+  Row *r = run.r;
+  int n = run.count;
+  auto f = run.barrier;
   mark_stage(run, layer, 3);
   pack_input(r->y, r->panelInput, 4096, n, f, epoch);
   linear_panel<4096, D>(l.w[AO], r->panelInput, r->result, n);

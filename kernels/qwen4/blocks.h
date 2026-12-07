@@ -145,6 +145,94 @@ __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
   }
   sync(f, e);
 }
+__device__ float block_maximum(float x) {
+  auto maxima = reinterpret_cast<float *>(workgroup_scratch());
+  x = maxval(x);
+  if (!lane())
+    maxima[threadIdx.x / 64] = x;
+  __syncthreads();
+  return fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+}
+// Preserve the signed INT8 representation in each packed byte.
+__device__ uint8_t quantized_byte(float x, float inv) {
+  return uint8_t(int8_t(rintf(fminf(127.f, fmaxf(-127.f, x * inv)))));
+}
+__device__ void quantize_verifier_input(Row *r, int n) {
+  for (int t = blockIdx.x; t < n; t += gridDim.x) {
+    int lid = threadIdx.x;
+    float4 x[2];
+    float peak = 0;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      x[i] = reinterpret_cast<const float4 *>(r[t].x)[lid + 256 * i];
+      auto v = x[i];
+      peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    float scale = block_maximum(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+    if (!lid)
+      r[t].xScale = scale;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      auto v = x[i];
+      uint32_t q = quantized_byte(v.x, inv) | (uint32_t(quantized_byte(v.y, inv)) << 8) |
+                   (uint32_t(quantized_byte(v.z, inv)) << 16) | (uint32_t(quantized_byte(v.w, inv)) << 24);
+      reinterpret_cast<uint32_t *>(r[t].qx)[lid + 256 * i] = q;
+    }
+    __syncthreads();
+  }
+}
+__device__ void quantize_expert_activation(Row *r, int n) {
+  for (int job = blockIdx.x; job < n * 8; job += gridDim.x) {
+    int slot = job % 8, lid = threadIdx.x;
+    Row &a = r[job / 8];
+    auto src = reinterpret_cast<const float2 *>(a.gu + slot * 1024);
+    float2 gate = src[lid], up = src[256 + lid];
+    float x = fp16(silu(gate.x) * up.x), y = fp16(silu(gate.y) * up.y);
+    float scale = block_maximum(fmaxf(fabsf(x), fabsf(y))) / 127.f, inv = scale ? 1.f / scale : 0.f;
+    if (!lid)
+      a.midScale[slot] = scale;
+    reinterpret_cast<uint16_t *>(a.qm + slot * 512)[lid] =
+        uint16_t(quantized_byte(x, inv)) | (uint16_t(quantized_byte(y, inv)) << 8);
+    __syncthreads();
+  }
+}
+// A 16-bit ordered score and an inverted 8-bit expert ID fit exactly
+// in the FP32 wave reduction. Equal scores select the smaller expert ID.
+__device__ unsigned ranked_router_score(float score, int id) {
+  uint16_t h = __half_as_ushort(H(score == 0 ? 0.f : score));
+  unsigned ordered = uint16_t(h & 0x8000 ? ~h : h ^ 0x8000);
+  return (ordered << 8) | (255 - id);
+}
+__device__ void select_verifier_experts(Row &a) {
+  unsigned scores[4];
+  for (int j = 0; j < 4; j++) {
+    int id = 64 * j + lane();
+    scores[j] = ranked_router_score(a.route[id], id);
+  }
+  float z = 0, m = 0;
+  for (int k = 0; k < 8; k++) {
+    unsigned x = max(max(scores[0], scores[1]), max(scores[2], scores[3]));
+    x = unsigned(maxval(float(x)));
+    unsigned id = 255 - (x & 255), ord = x >> 8;
+    float top = __half2float(__ushort_as_half(uint16_t(ord & 0x8000 ? ord ^ 0x8000 : ~ord)));
+    for (int j = 0; j < 4; j++)
+      if (scores[j] == x)
+        scores[j] = 0;
+    if (!k)
+      m = top;
+    float v = expf(top - m);
+    z += v;
+    if (!lane()) {
+      a.ids[k] = id;
+      a.ew[k] = v;
+    }
+  }
+  if (!lane()) {
+    for (int j = 0; j < 8; j++)
+      a.ew[j] = fp16(a.ew[j] / z);
+    a.sharedGate = sig(a.sharedGate);
+  }
+}
 __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
   Row *r = run.r;
@@ -155,12 +243,18 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
   linear_panel<D, 512>(l.w[SG], r->panelInput, r->sg, n);
   linear_panel<D, 512>(l.w[SU], r->panelInput, r->su, n);
-  if (!high)
+  if (!high && n <= 8)
+    quantize_verifier_input(r, n);
+  else if (!high)
     for (int t = wave(); t < n; t += waves())
       quant(r[t].x, r[t].qx, &r[t].xScale, D);
   sync(f, e);
   for (int t = wave(); t < n; t += waves()) {
     Row &a = r[t];
+    if (n <= 8) {
+      select_verifier_experts(a);
+      continue;
+    }
     float z = 0, m = 0;
     float values[4];
     for (int j = 0; j < 4; j++)
@@ -239,19 +333,24 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   sync(f, e);
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4 + 1] = __builtin_amdgcn_s_memrealtime();
-  for (int i = tid(); i < n * 8 * 512; i += nt()) {
-    Row &a = r[i / (8 * 512)];
-    int k = (i / 512) % 8, j = i % 512;
-    a.mid[k * 512 + j] = fp16(silu(a.gu[k * 1024 + j]) * a.gu[k * 1024 + 512 + j]);
-  }
-  sync(f, e);
-  if (!high) {
-    for (int i = wave(); i < n * 8; i += waves()) {
-      Row &a = r[i / 8];
-      int k = i % 8;
-      quant(a.mid + k * 512, a.qm + k * 512, &a.midScale[k], 512);
+  if (!high && n <= 8) {
+    quantize_expert_activation(r, n);
+    sync(f, e);
+  } else {
+    for (int i = tid(); i < n * 8 * 512; i += nt()) {
+      Row &a = r[i / (8 * 512)];
+      int k = (i / 512) % 8, j = i % 512;
+      a.mid[k * 512 + j] = fp16(silu(a.gu[k * 1024 + j]) * a.gu[k * 1024 + 512 + j]);
     }
     sync(f, e);
+    if (!high) {
+      for (int i = wave(); i < n * 8; i += waves()) {
+        Row &a = r[i / 8];
+        int k = i % 8;
+        quant(a.mid + k * 512, a.qm + k * 512, &a.midScale[k], 512);
+      }
+      sync(f, e);
+    }
   }
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4 + 2] = __builtin_amdgcn_s_memrealtime();

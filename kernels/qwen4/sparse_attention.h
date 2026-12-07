@@ -147,7 +147,7 @@ struct alignas(16) SparsePrefillTile {
 };
 static_assert(sizeof(SparsePrefillTile) <= 32 * 1024);
 
-__device__ void prefill_attention(Run &run, QCache cache) {
+__device__ __noinline__ void prefill_attention(Run &run, QCache cache) {
   constexpr int T = 64, CachedHeads = 4;
   auto &tile = *reinterpret_cast<SparsePrefillTile *>(workgroup_scratch());
   int lid = threadIdx.x, key = lid / 8, part = lid % 8;

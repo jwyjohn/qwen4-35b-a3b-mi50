@@ -28,6 +28,7 @@ type GPU struct {
 	fp16Panel                         *kfd.Kernel
 	forward, blit, geometry           *kfd.Kernel
 	contextKV, propose                *kfd.Kernel
+	prefillSpan, sparsePrefill        *kfd.Kernel
 	verify                            [9]*kfd.Kernel
 	shape                             [6]uint64
 	groups, targetGroups, draftGroups uint32
@@ -43,7 +44,7 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
+	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_prefill_span": &g.prefillSpan, "qwen4_sparse_prefill": &g.sparsePrefill, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
 		*out, err = p.KernelWithScratch(name)
 		if err != nil {
 			return nil, err
@@ -58,7 +59,7 @@ func OpenGPU() (*GPU, error) {
 		}
 		return g.groups
 	}
-	g.targetGroups = residentGroups(g.forward)
+	g.targetGroups = min(residentGroups(g.forward), residentGroups(g.prefillSpan))
 	g.draftGroups = min(residentGroups(g.contextKV), residentGroups(g.propose))
 	b, err := d.LoadCodeObject(kernels.Blit)
 	if err != nil {
@@ -68,7 +69,7 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	scratch := max(g.forward.PrivateSize, g.geometry.PrivateSize, g.blit.PrivateSize, g.contextKV.PrivateSize, g.propose.PrivateSize)
+	scratch := max(g.forward.PrivateSize, g.prefillSpan.PrivateSize, g.sparsePrefill.PrivateSize, g.geometry.PrivateSize, g.blit.PrivateSize, g.contextKV.PrivateSize, g.propose.PrivateSize)
 	for _, variant := range []struct {
 		width int
 		code  []byte
@@ -500,7 +501,12 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
 	if logits == n && n < len(e.verify) && e.verify[n] != nil {
 		kernel = e.verify[n]
 	}
-	if err = dispatch(e.GPU, kernel, e.targetGroups, &arg); err != nil {
+	if n >= 512 {
+		err = e.prefillSpans(arg)
+	} else {
+		err = dispatch(e.GPU, kernel, e.targetGroups, &arg)
+	}
+	if err != nil {
 		return err
 	}
 	if e.trace != nil && (e.traceAll || e.Position < e.tile*2 || n <= 8 || e.Position%8192 == 0) {
@@ -541,6 +547,22 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
 	e.Position += n
 	e.History = h
 	return nil
+}
+
+// Keep the three GDN layers, projections, MoE, and residuals in one span.
+// Hand off only the selected KV reads to the independent sparse-attention grid.
+func (e *Engine) prefillSpans(arg runArgs) error {
+	for layer := int32(3); layer < 40; layer += 4 {
+		arg.End = layer + 1
+		if err := dispatch(e.GPU, e.prefillSpan, e.targetGroups, &arg); err != nil {
+			return err
+		}
+		arg.First = layer
+		if err := dispatch(e.GPU, e.sparsePrefill, min(uint32(arg.Count)*2, e.groups*32), &arg); err != nil {
+			return err
+		}
+	}
+	return dispatch(e.GPU, e.prefillSpan, e.targetGroups, &arg)
 }
 
 func (e *Engine) reportTrace(rows int, wall time.Duration) {
