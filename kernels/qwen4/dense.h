@@ -1,4 +1,5 @@
 #pragma once
+#include "gdn_state.h"
 #include "panels.h"
 #include "w4_tile.h"
 
@@ -305,7 +306,30 @@ struct ProjectedOperands {
   __device__ H *output(int i) const { return rows[i].projectedGDN + offset; }
   __device__ float scale(int i) const { return rows[i].denseScale; }
 };
+struct ProjectedTileOperands {
+  Row *rows;
+  __device__ const int8_t *input(int i) const { return rows[i].denseInput; }
+  __device__ H *output(int i) const { return reinterpret_cast<H *>(workgroup_scratch()) + i * 128; }
+  __device__ float scale(int i) const { return rows[i].denseScale; }
+};
+
+// Save the four boundary outputs' inputs and the three inputs needed by the next tile.
+__device__ __noinline__ void convolve_gdn_interior(const Layer &layer, Run &run, int first, int head) {
+  auto tile = reinterpret_cast<const H *>(workgroup_scratch());
+  int lid = threadIdx.x;
+  if (lid < 7 * 16) {
+    int t = lid / 16, vector = lid % 16;
+    if (t >= 4)
+      t += 57;
+    reinterpret_cast<uint4 *>(run.r[first + t].projectedGDN)[head * 16 + vector] =
+        reinterpret_cast<const uint4 *>(tile)[t * 16 + vector];
+  }
+  for (int t = 4 + 4 * (lid / 64); t < 64; t += 16)
+    pack_gdn_head<true, true>(layer, run, nullptr, first + t, head, tile, first);
+}
+
 // QKV and Z share the A8 input. Store their rounded results in convolution order.
+template <bool Convolve = false>
 __device__ __noinline__ void project_w4_input(const Layer &layer, Run &run) {
   constexpr int rows = 64, columns = 128, panels = (8192 + 4096) / columns;
   // Four nearby row tiles share a weight panel in L2.
@@ -319,6 +343,15 @@ __device__ __noinline__ void project_w4_input(const Layer &layer, Run &run) {
     int col = (local / active) * columns;
     int offset = col < 8192 ? col : col - 8192;
     auto w = dense_bytes(layer.w[col < 8192 ? GQKV : GZ]) + size_t(offset / 64) * (D / 32) * 1152;
+    if constexpr (Convolve) {
+      if (col < 8192) {
+        w4_tile<rows, columns, false, true>(w, D, ProjectedTileOperands{run.r + t}, rows);
+        __syncthreads();
+        convolve_gdn_interior(layer, run, t, col / columns);
+        __syncthreads();
+        continue;
+      }
+    }
     w4_tile<rows, columns, false, true>(w, D, ProjectedOperands{run.r + t, col}, min(rows, run.count - t));
   }
 }

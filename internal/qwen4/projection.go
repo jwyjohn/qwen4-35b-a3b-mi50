@@ -32,6 +32,7 @@ func (e *Engine) canProjectGDN(arg runArgs) bool {
 type projectionSpanArgs struct {
 	runArgs
 	FirstRowMap uint64
+	ConvolveGDN uint64
 }
 
 // The first GDN projection consumes only the token embedding. Later layers
@@ -112,6 +113,10 @@ func (e *Engine) prefillProjections(run runArgs, ids []int32) error {
 		}
 	}
 	chunkTile := e.chunkedGDN && (!denseG32 || arg.LogitFrom == arg.Count)
+	// Packed recurrence uses 120 workgroups and one 16-head block per position.
+	// The projected chunk path consumes every raw row in its own factor kernel.
+	convolve := !chunkTile && arg.Verify == 0 && e.targetGroups == 120 && n%64 == 0 &&
+		uint64(n)*e.gdnInputBytes <= uint64(arg.Stride)*256*4
 	for layer := int32(0); layer < 40; layer++ {
 		arg.End = layer + 1
 		if layer == 39 && arg.LogitFrom == arg.Count {
@@ -119,12 +124,16 @@ func (e *Engine) prefillProjections(run runArgs, ids []int32) error {
 		}
 		enqueue(e.GPU, span, e.targetGroups, &spanArgs)
 		arg.First = layer
+		spanArgs.ConvolveGDN = 0
 		span = e.projection.resume
 		w4Layer := denseG32 && !slices.Contains(protectedLayers, int(layer))
 		if layer%4 == 3 {
 			enqueue(e.GPU, e.sparsePrefill, min(n*2, e.groups*32), arg)
 		} else if w4Layer {
-			enqueue(e.GPU, e.projection.w4, e.groups*16, arg)
+			if convolve {
+				spanArgs.ConvolveGDN = 1
+			}
+			enqueue(e.GPU, e.projection.w4, e.groups*16, &spanArgs)
 		} else {
 			launch := &gemm
 			if layer == 0 && first.N != 0 {

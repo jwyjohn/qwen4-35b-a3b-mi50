@@ -17,8 +17,9 @@ __device__ float gdn_decay(const Layer &layer, float input, int head) {
   return expf(-expf(__half2float(layer.w[GALOG][head])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
 }
 // A wave keeps a four-position convolution window for one head.
-template <bool Projected>
-__device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, const H *history, int t0, int head) {
+template <bool Projected, bool InTile = false>
+__device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, const H *history, int t0, int head,
+                                              const H *tile = nullptr, int first = 0) {
   constexpr int Steps = 4;
   auto blocks = reinterpret_cast<GDNBlock *>(run.scores);
   int n = run.count;
@@ -35,7 +36,10 @@ __device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, cons
 #pragma unroll
     for (int k = 0; k < 3; k++) {
       int prior = t0 - 3 + k, pos = run.start + prior;
-      window[half][k] = prior >= 0 ? gdn_input<Projected>(run.r[prior], channel)
+      if constexpr (InTile)
+        window[half][k] = __half2float(tile[(prior - first) * 128 + channel % 128]);
+      else
+        window[half][k] = prior >= 0 ? gdn_input<Projected>(run.r[prior], channel)
                         : pos >= 0 ? __half2float(history[(pos % 3) * 8192 + channel])
                                    : 0.f;
     }
@@ -44,7 +48,11 @@ __device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, cons
     float pair[2];
 #pragma unroll
     for (int half = 0; half < 2; half++) {
-      float x = gdn_input<Projected>(run.r[t], ch + 64 * half);
+      float x;
+      if constexpr (InTile)
+        x = __half2float(tile[(t - first) * 128 + lane() + 64 * half]);
+      else
+        x = gdn_input<Projected>(run.r[t], ch + 64 * half);
       float v = x * weights[half][3];
 #pragma unroll
       for (int k = 0; k < 3; k++)

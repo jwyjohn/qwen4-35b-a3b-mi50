@@ -1,7 +1,6 @@
 #pragma once
 #include "expert_prefill.h"
 #include "dense.h"
-#include "gdn_state.h"
 namespace q4 {
 // Four waves normalize one residual stream. Keep each input in registers
 // until its RMS is available. The short verifier has at most 60 streams.
@@ -801,7 +800,7 @@ __device__ __noinline__ void quantize_gdn_output(const Layer &layer, Run &run) {
   }
 }
 template <bool Pause = false, bool Resume = false, bool ProjectionReady = false>
-__device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
+__device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convolved = false) {
   verifier_rows(run.count);
   Row *r = run.r;
   int n = run.count;
@@ -832,8 +831,14 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     // time and channels together. Save the most recent three inputs afterwards.
     if (n <= 8)
       short_gdn_convolution(l, run, conv, idx);
-    else if (packed)
-      pack_gdn_convolution<ProjectionReady>(l, run, conv);
+    else if (packed) {
+      if (ProjectionReady && convolved) {
+        for (int job = wave(); job < (n / 64) * 64; job += waves())
+          pack_gdn_head<true>(l, run, conv, (job / 64) * 64, job % 64);
+      } else {
+        pack_gdn_convolution<ProjectionReady>(l, run, conv);
+      }
+    }
     else
       for (int i = tid(); i < n * 8192; i += nt()) {
         int t = i / 8192, ch = i % 8192;
