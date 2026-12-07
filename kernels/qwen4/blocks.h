@@ -542,6 +542,72 @@ __device__ __noinline__ bool shared_verifier_product(const Layer &l, Row *r) {
 #endif
   return false;
 }
+// Group zero selects the routed experts. The other groups can finish the shared
+// expert in parallel. Its 512 inputs fit in LDS and contain sixteen G32 groups.
+template <int Rows>
+__device__ __noinline__ void shared_down_waves(const H *weight, Row *rows) {
+  static_assert(Rows >= 2 && Rows <= 6);
+  constexpr int columns = 16, groups = 512 / 32;
+  int waveID = threadIdx.x / 64, laneID = lane();
+  int firstPanel = (int(blockIdx.x) - 1) * 4;
+  if (firstPanel >= D / columns)
+    return;
+  auto input = reinterpret_cast<uint32_t(*)[512 / 4]>(workgroup_scratch());
+  auto scales = reinterpret_cast<float *>(input + Rows);
+  for (int rowID = waveID; rowID < Rows; rowID += 4) {
+    auto source = reinterpret_cast<const uint4 *>(rows[rowID].b);
+    uint4 packed = source[laneID];
+    float values[8], peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      values[j] = __half2float(reinterpret_cast<const H *>(&packed)[j]);
+      peak = fmaxf(peak, fabsf(values[j]));
+    }
+    float scale = maxval(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+    if (!laneID)
+      scales[rowID] = scale;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      uint32_t word = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++)
+        word |= uint32_t(quantized_byte(values[4 * j + k], inv)) << (8 * k);
+      input[rowID][laneID * 2 + j] = word;
+    }
+  }
+  __syncthreads();
+  for (int panel = firstPanel + waveID; panel < D / columns; panel += (gridDim.x - 1) * 4) {
+    int col = panel * columns + laneID % columns, part = laneID / columns;
+    float sums[4][Rows];
+#pragma unroll
+    for (int g = 0; g < 4; g++) {
+      int group = 4 * g + part;
+      auto block = dense_bytes(weight) + (size_t(col / 64) * groups + group) * 1152;
+      uint4 w = reinterpret_cast<const uint4 *>(block + 128)[col % 64];
+      float scale = __half2float(reinterpret_cast<const H *>(block)[col % 64]);
+      uint32_t codes[] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+      for (int t = 0; t < Rows; t++) {
+        auto x = reinterpret_cast<const uint4 *>(&input[t][8 * group]);
+        uint4 lo = x[0], hi = x[1];
+        uint32_t act[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        int dot = 0;
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+          dot = dot8nibbles(codes[k], act[2 * k], act[2 * k + 1], dot, k == 0);
+        float v = fmaf(float(dot), scale, 0.f);
+        v += __shfl_down(v, 32);
+        v += __shfl_down(v, 16);
+        sums[g][t] = v;
+      }
+    }
+    // Preserve the dense_short reduction order and its final FP16 rounding.
+    if (!part)
+#pragma unroll
+      for (int t = 0; t < Rows; t++)
+        rows[t].so[col] = scaled_half((sums[0][t] + sums[1][t]) + (sums[2][t] + sums[3][t]), scales[t] / 16.f);
+  }
+}
 __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
   Row *r = run.r;
@@ -571,6 +637,13 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
         quant(r[t].x, r[t].denseInput, &r[t].denseScale, D);
   }
   sync(f, e);
+#if QWEN4_VERIFY_ROWS >= 2 && QWEN4_VERIFY_ROWS <= 6
+  bool overlapShared = sharedProduct && !high && dense_w4(l.w[SD]) && gridDim.x > 1;
+  if (overlapShared && blockIdx.x > 0)
+    shared_down_waves<QWEN4_VERIFY_ROWS>(l.w[SD], r);
+#else
+  constexpr bool overlapShared = false;
+#endif
   if (n <= 8) {
     if (blockIdx.x == 0) {
       for (int t = threadIdx.x / 64; t < n; t += 4)
@@ -683,13 +756,13 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   if (!high)
     quantize_expert_activation(r, n);
 #endif
-  if (dense_w4(l.w[SD])) {
+  if (!overlapShared && dense_w4(l.w[SD])) {
     prepare_dense<512>(r, sharedInput, n, f, e);
     target_projection<512, D>(l.w[SD], r, sharedInput, r->so, n);
   }
   if (!high) {
 #if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
-    if (!dense_w4(l.w[SD]))
+    if (overlapShared || !dense_w4(l.w[SD]))
       sync(f, e);
 #else
     if (n <= 8)
