@@ -11,10 +11,11 @@ __device__ __forceinline__ void store_w4(H *dst, float a, float b, float c, floa
 }
 // Expand four G32 groups per tile. Dense and routed projections use the same
 // integer dot products, FP32 group scaling, and FP16 rounding.
-template <int Rows, int Cols, bool MixControls = false, class Operands>
+template <int Rows, int Cols, bool MixControls = false, bool PackRows = false, class Operands>
 __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operands &operands, int used) {
   constexpr int columnLanes = Rows == 8 ? 32 : 16, rowLanes = 256 / columnLanes;
   constexpr int nr = Cols / columnLanes, mr = Rows / rowLanes;
+  static_assert(!PackRows || mr == 4);
   static_assert((4 * 8 * (Cols + Rows) + 4 * Cols) * sizeof(uint32_t) <= 32768);
   auto data = workgroup_scratch();
   auto w = reinterpret_cast<uint32_t(*)[8][Cols]>(data);
@@ -48,13 +49,15 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
     }
     if (lid < Rows * 4) {
       int r = lid % Rows, h = lid / Rows;
+      // Group the four rows owned by one projection lane into a single LDS vector.
+      int slot = PackRows ? (r % rowLanes) * mr + r / rowLanes : r;
       const int8_t *ap = operands.input(min(r, used - 1));
       auto src = reinterpret_cast<const uint4 *>(ap + 32 * (block + h));
       uint4 a = src[0], b = src[1];
       uint32_t values[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
       for (int j = 0; j < 8; j++)
-        x[h][j][r] = values[j];
+        x[h][j][slot] = values[j];
     }
     __syncthreads();
 #pragma unroll
@@ -63,9 +66,17 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
 #pragma unroll
       for (int j = 0; j < 8; j++) {
         uint32_t activations[mr];
+        if constexpr (PackRows) {
+          uint4 v = *reinterpret_cast<const uint4 *>(&x[h][j][4 * t]);
+          activations[0] = v.x;
+          activations[1] = v.y;
+          activations[2] = v.z;
+          activations[3] = v.w;
+        } else {
 #pragma unroll
-        for (int r = 0; r < mr; r++)
-          activations[r] = x[h][j][t + r * rowLanes];
+          for (int r = 0; r < mr; r++)
+            activations[r] = x[h][j][t + r * rowLanes];
+        }
 #pragma unroll
         for (int off = 0; off < nr; off += 4) {
           uint4 v = *reinterpret_cast<const uint4 *>(&w[h][j][col + (off / 4) * columnLanes * 4]);

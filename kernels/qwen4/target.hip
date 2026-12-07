@@ -25,6 +25,21 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
 }
 
 #endif
+// Four residual streams start with the same embedding. A compact first-layer
+// projection reads representative tokens and later restores the original order.
+__device__ __forceinline__ void embed_rows(Row *rows, const H *embeddings, int count,
+                                           const int *representatives = nullptr, int distinct = 0) {
+  constexpr int vectors = D / 8;
+  for (int i = tid(); i < count * vectors; i += nt()) {
+    int t = i / vectors, j = i % vectors;
+    int source = representatives ? representatives[t < distinct ? t : 0] : t;
+    uint4 value = reinterpret_cast<const uint4 *>(embeddings + source * D)[j];
+#pragma unroll
+    for (int stream = 0; stream < 4; stream++)
+      reinterpret_cast<uint4 *>(rows[t].res + stream * D)[j] = value;
+  }
+}
+
 // A long prefill span resumes at a QSA output and ends at the next QSA selection.
 // The short target completes every layer in one dispatch.
 template <bool Span, bool ChunkGDN = false, bool ProjectGDN = false>
@@ -41,9 +56,14 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
       for (int j = tid(); j < ringBytes / sizeof(uint4); j += nt())
         dst[j] = src[j];
     }
-    for (int i = tid(); i < run.count * 4 * D; i += nt()) {
-      int t = i / (4 * D);
-      r[t].res[i % (4 * D)] = run.emb[t * D + i % D];
+    if (firstRowMap) {
+      // The FP16 control projections select their long-input reduction at 1024 rows.
+      embed_rows(r, run.emb, max(1024, firstRowMap[0]), firstRowMap + 1, firstRowMap[0]);
+    } else {
+      for (int i = tid(); i < run.count * 4 * D; i += nt()) {
+        int t = i / (4 * D);
+        r[t].res[i % (4 * D)] = run.emb[t * D + i % D];
+      }
     }
     sync(run.barrier, epoch);
   }
@@ -62,6 +82,16 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
           int t = j / vectors, ch = j % vectors;
           reinterpret_cast<uint4 *>(r[t].projectedGDN)[ch] = compact[index[t] * vectors + ch];
         }
+        embed_rows(r, run.emb, run.count);
+        // The first layer has no QSA index. Its unused index slots hold four
+        // injection weights and the two 32-channel gate projections per token.
+        constexpr int gateVectors = 1 + 2 * 32 / 4;
+        for (int j = tid(); j < run.count * gateVectors; j += nt()) {
+          int t = j / gateVectors, v = j % gateVectors;
+          auto source = reinterpret_cast<const float4 *>(r[index[t]].idx);
+          float *dst = v == 0 ? r[t].inject : v <= 8 ? r[t].alpha + 4 * (v - 1) : r[t].beta + 4 * (v - 9);
+          *reinterpret_cast<float4 *>(dst) = source[v];
+        }
         sync(run.barrier, epoch);
       }
       gdn<false, ChunkGDN, true>(layer, run, i, epoch);
@@ -77,7 +107,8 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
         run.ticks[i * 6] = __builtin_amdgcn_s_memrealtime();
       if (i == 1)
         engram(layer, run, epoch);
-      hc<Span>(layer, r, run.count, HN1, true, run.barrier, epoch, updateOnEntry);
+      int controlRows = i == 0 && firstRowMap ? max(1024, firstRowMap[0]) : run.count;
+      hc<Span>(layer, r, controlRows, HN1, true, run.barrier, epoch, updateOnEntry);
       if (run.ticks && !tid())
         run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
       if (i >= 20 && i <= 36 && i % 4 == 0 && run.auxFrom < run.count) {

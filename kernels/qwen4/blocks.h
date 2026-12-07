@@ -712,11 +712,17 @@ __device__ __noinline__ void stage_gdn_projection(const Layer &layer, Run &run, 
   int count = firstRowMap ? firstRowMap[0] : run.count;
   for (int i = tid(); i < (D / 8) * count; i += nt()) {
     int t = i / (D / 8);
-    int source = firstRowMap ? firstRowMap[1 + t] : t;
-    compact[i] = reinterpret_cast<const uint4 *>(run.r[source].panelInput)[i % (D / 8)];
+    compact[i] = reinterpret_cast<const uint4 *>(run.r[t].panelInput)[i % (D / 8)];
   }
-  small_projection<D, 32>(layer.w[GA], run.r->panelInput, run.r->alpha, run.count);
-  small_projection<D, 32>(layer.w[GB], run.r->panelInput, run.r->beta, run.count);
+  float *alpha = run.r->alpha, *beta = run.r->beta;
+  if (firstRowMap) {
+    for (int t = tid(); t < count; t += nt())
+      *reinterpret_cast<float4 *>(run.r[t].idx) = *reinterpret_cast<const float4 *>(run.r[t].inject);
+    alpha = run.r->idx + 4;
+    beta = alpha + 32;
+  }
+  small_projection<D, 32>(layer.w[GA], run.r->panelInput, alpha, count);
+  small_projection<D, 32>(layer.w[GB], run.r->panelInput, beta, count);
 }
 
 // One block gates and quantizes one row. Keep the FP16 values in registers

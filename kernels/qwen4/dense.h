@@ -312,7 +312,7 @@ __device__ __noinline__ void project_w4_input(const Layer &layer, Run &run) {
     int t = job / panels * rows, col = job % panels * columns;
     int offset = col < 8192 ? col : col - 8192;
     auto w = dense_bytes(layer.w[col < 8192 ? GQKV : GZ]) + size_t(offset / 64) * (D / 32) * 1152;
-    w4_tile<rows, columns>(w, D, ProjectedOperands{run.r + t, col}, min(rows, run.count - t));
+    w4_tile<rows, columns, false, true>(w, D, ProjectedOperands{run.r + t, col}, min(rows, run.count - t));
   }
 }
 template <int Rows, int Cols>
