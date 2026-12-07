@@ -651,7 +651,7 @@ func (e *Engine) stage(h History, ids []int32, slot promptSlot, offset int) (His
 	}
 	return h, nil
 }
-func (e *Engine) target(ids []int32, logits int, anchorStaged bool) error {
+func (e *Engine) target(ids []int32, logits int, anchorStaged bool, rowOffset int) error {
 	slot := e.promptSlots[0]
 	h, offset := e.History, 0
 	if anchorStaged {
@@ -665,15 +665,16 @@ func (e *Engine) target(ids []int32, logits int, anchorStaged bool) error {
 			return err
 		}
 	}
-	return e.targetStaged(ids, logits, h, slot, 0)
+	return e.targetStaged(ids, logits, h, slot, 0, rowOffset)
 }
-func (e *Engine) targetStaged(ids []int32, logits int, h History, slot promptSlot, auxFrom int) error {
+func (e *Engine) targetStaged(ids []int32, logits int, h History, slot promptSlot, auxFrom, rowOffset int) error {
 	n := len(ids)
-	if n < 1 || n > e.tile || logits < 0 || logits > min(n, 8) || auxFrom < 0 || auxFrom > n || e.Position+n > int(e.args.Capacity) {
-		return fmt.Errorf("target tile out of bounds at %d (%d rows, %d logits)", e.Position, n, logits)
+	if n < 1 || rowOffset < 0 || n > e.tile-rowOffset || logits < 0 || logits > min(n, 8) || auxFrom < 0 || auxFrom > n || e.Position+n > int(e.args.Capacity) {
+		return fmt.Errorf("target tile out of bounds at %d (%d rows at offset %d, %d logits)", e.Position, n, rowOffset, logits)
 	}
 	var err error
 	arg := e.args
+	arg.Rows += uint64(rowOffset) * e.shape[0]
 	arg.Embedding = slot.embedding.VA
 	arg.PLE = slot.engram.VA
 	arg.Start = int32(e.Position)

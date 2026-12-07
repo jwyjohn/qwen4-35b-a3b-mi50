@@ -8,9 +8,11 @@ import (
 // Measure each verification width within the request. Start with two, four and eight rows.
 // Estimate the number of admitted target outputs from observed draft edges.
 type verificationPolicy struct {
-	cost    [9]time.Duration
-	samples [9]int
-	bins    [8]struct{ matches, trials int }
+	draftCost    time.Duration
+	draftSamples int
+	cost         [9]time.Duration
+	samples      [9]int
+	bins         [8]struct{ matches, trials int }
 }
 
 func (l *draftLattice) pathConfidence(offset int, ids []int32) (out [7]float32) {
@@ -42,6 +44,10 @@ func (p *verificationPolicy) observeCost(rows int, elapsed time.Duration) {
 }
 
 func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime time.Duration) int {
+	// A fresh lattice can serve multiple rounds. Charge each width the
+	// recent average for both new proposals and reused paths.
+	p.draftSamples++
+	p.draftCost += (draftTime - p.draftCost) / time.Duration(min(48, p.draftSamples))
 	if rows <= 2 || p.samples[8] < 3 {
 		return rows
 	}
@@ -73,7 +79,7 @@ func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime ti
 	}
 	best := rows
 	for w := rows - 1; w >= 2; w-- {
-		if admitted[w]*float64(costs[best]+draftTime) > 1.03*admitted[best]*float64(costs[w]+draftTime) {
+		if admitted[w]*float64(costs[best]+p.draftCost) > 1.03*admitted[best]*float64(costs[w]+p.draftCost) {
 			best = w
 		}
 	}

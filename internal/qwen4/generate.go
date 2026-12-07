@@ -272,7 +272,7 @@ func (e *Engine) prefill(prompt []int32, start int, spec bool, res *model.Result
 		if spec {
 			auxFrom = min(n, max(0, len(prompt)-2048-start))
 		}
-		if err = e.targetStaged(prompt[start:next], score, history, e.promptSlots[slot], auxFrom); err != nil {
+		if err = e.targetStaged(prompt[start:next], score, history, e.promptSlots[slot], auxFrom, 0); err != nil {
 			return err
 		}
 		if auxFrom < n {
@@ -407,6 +407,8 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 	latticeStart := -1
 	lattice := (*draftLattice)(unsafe.Pointer(uintptr(e.candidates.VA + 80*4)))
 	var draftWall, verifyWall, restoreWall, contextWall time.Duration
+	// Hold accepted target features until the next proposal reads the draft KV.
+	pending := 0
 	var policy verificationPolicy
 	for more {
 		start, h := e.Position, e.History
@@ -423,6 +425,16 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			if len(path) != 0 {
 				res.DraftLatticeHits++
 			} else {
+				if pending > 0 {
+					begin := time.Now()
+					if err = e.install(start-pending, 0, pending); err != nil {
+						return nil, err
+					}
+					elapsed := time.Since(begin)
+					contextWall += elapsed
+					stageStart = stageStart.Add(elapsed)
+					pending = 0
+				}
 				panels := vocab.panels()
 				path, err = e.draft(anchor, panels)
 				if err != nil {
@@ -450,12 +462,17 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			ids = ids[:policy.width(confidence, len(ids), time.Since(stageStart))]
 			res.Rounds++
 			res.Verified += len(ids) - 1
+		} else {
+			// The last target step has no subsequent proposal.
+			pending = 0
 		}
 		draftWall += time.Since(stageStart)
 		stageStart = time.Now()
 		p := &req.Params
 		e.deviceGreedy = p.Greedy() && req.Logprobs < 0 && res.Output >= req.MinTokens && len(p.LogitBias) == 0 && len(p.AllowedTokens) == 0 && (p.RepetitionPenalty == 0 || p.RepetitionPenalty == 1) && p.FrequencyPenalty == 0 && p.PresencePenalty == 0
-		if err = e.target(ids, len(ids), fresh); err != nil {
+		// A reused path ends within the original eight-row proposal. Append
+		// after the accepted rows and overwrite the rejected features.
+		if err = e.target(ids, len(ids), fresh, pending); err != nil {
 			return nil, err
 		}
 		verifiedTime := time.Since(stageStart)
@@ -510,11 +527,7 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 				}
 			}
 			restoreWall += time.Since(stageStart)
-			stageStart = time.Now()
-			if err = e.install(start, 0, acceptedInputs); err != nil {
-				return nil, err
-			}
-			contextWall += time.Since(stageStart)
+			pending += acceptedInputs
 		}
 	}
 	res.DecodeTime = time.Since(tick)
