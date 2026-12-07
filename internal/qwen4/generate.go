@@ -104,10 +104,19 @@ func (e *Engine) draft(anchor int32, panels []int32) ([]int32, error) {
 	// The GPU writes four 7-by-16 lattice arrays after its 80-word header.
 	const panelOffset = 80 + 4*7*16
 	copy(unsafe.Slice((*int32)(e.candidates.Ptr()), 1024)[panelOffset:], panels)
-	if err := dispatch(e.GPU, e.propose, e.draftGroups, &a); err != nil {
+	// The draft reads embeddings. The target also needs the anchor's Engram row.
+	submit(e.GPU, e.propose, e.draftGroups, &a)
+	_, readErr := e.eng.Gather(e.History, []int32{anchor}, e.ple.Bytes())
+	if err := e.q.Wait(e.done, 10*time.Minute); err != nil {
 		return nil, err
 	}
+	if readErr != nil {
+		return nil, readErr
+	}
 	ids := unsafe.Slice((*int32)(e.candidates.Ptr()), 8)
+	if ids[0] != anchor {
+		return nil, fmt.Errorf("DFlash2 anchor mismatch: have %d, want %d", ids[0], anchor)
+	}
 	out := append([]int32(nil), ids...)
 	for _, id := range out {
 		if id < 0 || id >= Vocab {
@@ -235,7 +244,7 @@ func (e *Engine) prefill(prompt []int32, start int, spec bool, res *model.Result
 	ready := make(chan prepared, 1)
 	slot := 0
 	n := min(e.tile, len(prompt)-start)
-	history, err := e.stage(e.History, prompt[start:start+n], e.promptSlots[slot])
+	history, err := e.stage(e.History, prompt[start:start+n], e.promptSlots[slot], 0)
 	if err != nil {
 		return err
 	}
@@ -251,7 +260,7 @@ func (e *Engine) prefill(prompt []int32, start int, spec bool, res *model.Result
 		if nextCount > 0 {
 			pending = true
 			go func(h History, ids []int32, buf promptSlot) {
-				final, err := e.stage(h, ids, buf)
+				final, err := e.stage(h, ids, buf, 0)
 				ready <- prepared{final, err}
 			}(history, prompt[next:next+nextCount], e.promptSlots[1-slot])
 		}
@@ -445,7 +454,7 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 		stageStart = time.Now()
 		p := &req.Params
 		e.deviceGreedy = p.Greedy() && req.Logprobs < 0 && res.Output >= req.MinTokens && len(p.LogitBias) == 0 && len(p.AllowedTokens) == 0 && (p.RepetitionPenalty == 0 || p.RepetitionPenalty == 1) && p.FrequencyPenalty == 0 && p.PresencePenalty == 0
-		if err = e.target(ids, len(ids)); err != nil {
+		if err = e.target(ids, len(ids), fresh); err != nil {
 			return nil, err
 		}
 		verifiedTime := time.Since(stageStart)

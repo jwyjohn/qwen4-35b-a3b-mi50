@@ -218,10 +218,13 @@ func (g *GPU) Geometry() [6]uint64 { return g.shape }
 func enqueue[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) {
 	g.q.Submit(&kfd.Dispatch{Kernel: k, Grid: [3]uint32{groups * 256, 1, 1}, Block: [3]uint16{256, 1, 1}, Args: unsafe.Pointer(arg), ArgSize: unsafe.Sizeof(*arg), Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem})
 }
-func dispatch[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) error {
+func submit[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) {
 	enqueue(g, k, groups, arg)
 	g.done.Reset()
 	g.q.SubmitBarrier(g.done, kfd.ScopeSystem)
+}
+func dispatch[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) error {
+	submit(g, k, groups, arg)
 	return g.q.Wait(g.done, 10*time.Minute)
 }
 func (g *GPU) copy(src, dst, size uint64) error {
@@ -614,13 +617,13 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	ok = true
 	return e, nil
 }
-func (e *Engine) stage(h History, ids []int32, slot promptSlot) (History, error) {
-	h, err := e.eng.Gather(h, ids, slot.engram.Bytes())
+func (e *Engine) stage(h History, ids []int32, slot promptSlot, offset int) (History, error) {
+	h, err := e.eng.Gather(h, ids, slot.engram.Bytes()[offset*Hidden*2:])
 	if err != nil {
 		return h, err
 	}
 	for i, id := range ids {
-		dst := slot.embedding.Bytes()[i*Hidden*2 : (i+1)*Hidden*2]
+		dst := slot.embedding.Bytes()[(offset+i)*Hidden*2 : (offset+i+1)*Hidden*2]
 		n, err := e.embedding.ReadAt(dst, int64(id)*Hidden*2)
 		if err != nil {
 			return h, err
@@ -631,11 +634,19 @@ func (e *Engine) stage(h History, ids []int32, slot promptSlot) (History, error)
 	}
 	return h, nil
 }
-func (e *Engine) target(ids []int32, logits int) error {
+func (e *Engine) target(ids []int32, logits int, anchorStaged bool) error {
 	slot := e.promptSlots[0]
-	h, err := e.stage(e.History, ids, slot)
-	if err != nil {
-		return err
+	h, offset := e.History, 0
+	if anchorStaged {
+		h = h.advance(int64(ids[0]))
+		offset = 1
+	}
+	if offset < len(ids) {
+		var err error
+		h, err = e.stage(h, ids[offset:], slot, offset)
+		if err != nil {
+			return err
+		}
 	}
 	return e.targetStaged(len(ids), logits, h, slot, 0)
 }
