@@ -298,6 +298,37 @@ __device__ __forceinline__ void dense_tile(const uint8_t *w, Row *r, float *out,
   w4_tile<Rows, Cols>(w + size_t(col / 64) * (k / 32) * 1152, k, DenseOperands{r, out + col}, used);
 }
 
+// The residual up projection produces four control values per feature.
+struct ControlMixOperands {
+  Row *rows;
+  int first;
+
+  __device__ const int8_t *input(int i) const { return rows[i].denseInput; }
+  __device__ float scale(int i) const { return rows[i].denseScale; }
+  __device__ void store(int i, int offset, const float (&controls)[8], float sc) const {
+    Row &v = rows[i];
+    int k = first + offset;
+    float x = 0, y = 0;
+#pragma unroll
+    for (int stream = 0; stream < 4; stream++) {
+      auto norm = __half22float2(*reinterpret_cast<const __half2 *>(v.controlNorm + stream * D + k));
+      x += norm.x * sig(fp16(controls[2 * stream] * sc));
+      y += norm.y * sig(fp16(controls[2 * stream + 1] * sc));
+    }
+    v.x[k] = fp16(x * .25f);
+    v.x[k + 1] = fp16(y * .25f);
+    v.panelInput[k / 2] = halfPair(v.x[k], v.x[k + 1]);
+  }
+};
+
+__device__ __noinline__ void w4_control_mix(const H *weights, Row *rows, int n) {
+  constexpr int tileRows = 64, tileFeatures = 32, panels = D / tileFeatures;
+  for (int job = blockIdx.x; job < ((n + tileRows - 1) / tileRows) * panels; job += gridDim.x) {
+    int t = job / panels * tileRows, first = (job % panels) * tileFeatures;
+    w4_tile<tileRows, 128, true>(dense_bytes(weights), 256, ControlMixOperands{rows + t, first}, min(tileRows, n - t));
+  }
+}
+
 template <int Cols>
 __device__ __noinline__ void dense_long(const uint8_t *w, Row *r, float *out, int k, int m, int n) {
   constexpr int Rows = 64;

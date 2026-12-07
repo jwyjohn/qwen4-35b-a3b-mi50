@@ -140,12 +140,19 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
 // supplies the same two FP16 values to all eight grouped query heads.
 struct alignas(16) SparsePrefillTile {
   int8_t values[64][256];
-  uint32_t valueScales[64][4], query[8][128];
+  alignas(16) uint16_t valueScales[32][4][2];
+  uint32_t query[8][128];
   float scores[8][64];
   uint32_t probabilities[8][32];
   float peak[8], denominator[8], rescale[8];
 };
 static_assert(sizeof(SparsePrefillTile) <= 32 * 1024);
+
+__device__ __forceinline__ uint32_t sparse_value_pair(const SparsePrefillTile &tile, int k, int column) {
+  uint32_t values = halfPair(float(tile.values[k][column]), float(tile.values[k + 1][column]));
+  uint32_t scales = *reinterpret_cast<const uint32_t *>(tile.valueScales[k / 2][column / 64]);
+  return __builtin_bit_cast(uint32_t, __builtin_bit_cast(HalfPair, values) * __builtin_bit_cast(HalfPair, scales));
+}
 
 __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
   constexpr int T = 64, CachedHeads = 2;
@@ -197,7 +204,7 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
               *reinterpret_cast<const uint4 *>(cache.kv + off + 512 + 128 * u);
           float keyScale = __half2float(cache.scales[off / 64 + 2 * u]);
           if (!(part % 4))
-            tile.valueScales[slot][2 * u + part / 4] =
+            tile.valueScales[slot / 2][2 * u + part / 4][slot % 2] =
                 reinterpret_cast<const uint16_t *>(cache.scales)[off / 64 + 8 + 2 * u];
           uint32_t kw[] = {kp.x, kp.y, kp.z, kp.w}, keys[8];
 #pragma unroll
@@ -244,12 +251,19 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
 #pragma unroll
       for (int h = 0; h < 8; h++)
         result[h] *= tile.rescale[h];
-      // An odd tail has zero probability in the padded lane.
-      for (int k = 0; k < min(T, end - start); k += 2) {
-        auto ab = halfPair(float(tile.values[k][lid]), float(tile.values[k + 1][lid]));
-        auto scalePair = tile.valueScales[k][lid / 64] | (tile.valueScales[k + 1][lid / 64] << 16);
-        auto v = __builtin_bit_cast(uint32_t, __builtin_bit_cast(HalfPair, ab) *
-                                                  __builtin_bit_cast(HalfPair, scalePair));
+      // Four selected positions share one aligned probability load per head.
+      int used = min(T, end - start), k = 0;
+      for (; k + 4 <= used; k += 4) {
+        uint32_t first = sparse_value_pair(tile, k, lid);
+        uint32_t second = sparse_value_pair(tile, k + 2, lid);
+#pragma unroll
+        for (int h = 0; h < 8; h++) {
+          auto p = *reinterpret_cast<const uint2 *>(tile.probabilities[h] + k / 2);
+          result[h] = dot2(second, p.y, dot2(first, p.x, result[h]));
+        }
+      }
+      for (; k < used; k += 2) {
+        uint32_t v = sparse_value_pair(tile, k, lid);
 #pragma unroll
         for (int h = 0; h < 8; h++)
           result[h] = dot2(v, tile.probabilities[h][k / 2], result[h]);

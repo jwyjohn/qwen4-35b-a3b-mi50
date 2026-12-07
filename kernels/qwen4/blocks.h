@@ -215,6 +215,12 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     sync(f, e);
     return;
   }
+  if (quantized && n >= 1024) {
+    prepare_dense<256>(r, r->panelInput, n, f, e);
+    w4_control_mix(l.w[base + 2], r, n);
+    sync(f, e);
+    return;
+  }
   if (!quantized && n >= 1024) {
     large_panel<3, 8, 4, 1, PanelUse::ResidualMix>(l.w[base + 2], reinterpret_cast<const uint32_t *>(r->mix),
                                                    r->x, 256, 4 * D, n, r);

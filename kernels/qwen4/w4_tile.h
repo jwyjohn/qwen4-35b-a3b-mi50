@@ -11,7 +11,7 @@ __device__ __forceinline__ void store_w4(H *dst, float a, float b, float c, floa
 }
 // Expand four G32 groups per tile. Dense and routed projections use the same
 // integer dot products, FP32 group scaling, and FP16 rounding.
-template <int Rows, int Cols, class Operands>
+template <int Rows, int Cols, bool MixControls = false, class Operands>
 __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operands &operands, int used) {
   constexpr int columnLanes = Rows == 8 ? 32 : 16, rowLanes = 256 / columnLanes;
   constexpr int nr = Cols / columnLanes, mr = Rows / rowLanes;
@@ -26,7 +26,17 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
 #pragma unroll
     for (int pp = 0; pp < Cols / 64; pp++) {
       int group = lid / 64, ch = lid % 64, lc = pp * 64 + ch;
-      const uint8_t *src = base + (pp * (K / 32) + block + group) * 1152;
+      int panel = pp;
+      if constexpr (MixControls) {
+        static_assert(Rows == 64 && Cols == 128);
+        // Each lane accumulates two adjacent features from each of four streams.
+        int feature = operands.first + ch % 32;
+        int stream = 2 * pp + ch / 32;
+        panel = (stream * D + feature) / 64;
+        lc = 64 * pp + (ch % 32 / 2) * 4 + (ch / 32) * 2 + ch % 2;
+        ch = feature % 64;
+      }
+      const uint8_t *src = base + (panel * (K / 32) + block + group) * 1152;
       uint4 pack = reinterpret_cast<const uint4 *>(src + 128)[ch];
       scale[group][lc] = __half2float(reinterpret_cast<const H *>(src)[ch]);
       uint32_t words[] = {pack.x, pack.y, pack.z, pack.w};
@@ -82,12 +92,16 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
   for (int r = 0; r < mr; r++)
     if (t + r * rowLanes < used) {
       int i = t + r * rowLanes;
-      auto *out = operands.output(i) + col;
       float sc = operands.scale(i) / 16.f;
+      if constexpr (MixControls) {
+        operands.store(i, col / 2, accum[r], sc);
+      } else {
+        auto *out = operands.output(i) + col;
 #pragma unroll
-      for (int c = 0; c < nr; c += 4)
-        store_w4(out + (c / 4) * columnLanes * 4, accum[r][c] * sc, accum[r][c + 1] * sc, accum[r][c + 2] * sc,
-                 accum[r][c + 3] * sc);
+        for (int c = 0; c < nr; c += 4)
+          store_w4(out + (c / 4) * columnLanes * 4, accum[r][c] * sc, accum[r][c + 1] * sc,
+                   accum[r][c + 2] * sc, accum[r][c + 3] * sc);
+      }
     }
 }
 } // namespace q4
