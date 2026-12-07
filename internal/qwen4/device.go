@@ -393,28 +393,34 @@ func (e *Engine) loadWeights(dir string) error {
 			continue
 		}
 		kind := e.repack
+		var layout int32
+		alignRows := 64
 		width := t.Shape[len(t.Shape)-1]
 		rowBytes := uint64(width / 32 * 18)
 		if t.Format == "w4g32" && len(t.Shape) == 2 && t.Shape[0] < 64 {
 			continue // Narrow dense matrices keep their portable G32 rows.
 		}
-		if t.Format != "w4g32" {
+		if t.Format == "w4g32" && len(t.Shape) == 3 {
+			layout = 1 // Interleave eight panels. Keep each expert in one piece.
+			alignRows = t.Shape[1]
+		} else if t.Format != "w4g32" {
 			if !panelWeight(key, t) {
 				continue
 			}
 			kind = e.fp16Panel
+			layout = panelShift(t)
 			rowBytes = uint64(width * 2)
 		}
 
 		rows := int(uint64(t.Size) / rowBytes)
-		chunk := int(scratch.Size/rowBytes) / 64 * 64
+		chunk := int(scratch.Size/rowBytes) / alignRows * alignRows
 		for first := 0; first < rows; first += chunk {
 			count := min(chunk, rows-first)
 			addr := e.addr[key] + uint64(first)*rowBytes
 			args := struct {
-				Src, Dst           uint64
-				Rows, Width, Shift int32
-			}{addr, scratch.VA, int32(count), int32(width), panelShift(t)}
+				Src, Dst            uint64
+				Rows, Width, Layout int32
+			}{addr, scratch.VA, int32(count), int32(width), layout}
 			if err = dispatch(e.GPU, kind, e.groups*16, &args); err != nil {
 				return err
 			}

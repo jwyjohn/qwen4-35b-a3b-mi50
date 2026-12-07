@@ -306,12 +306,14 @@ extern "C" __global__ void qwen4_rollback(Cache *cache, const H *snapshot, const
 
 // Reorder G32 weights inside each 64-output panel once at load time. A byte
 // holds the same byte lane of two DOT4 operands, one in each nibble.
-extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width, int) {
+extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width, int routed) {
   int groups = width / 32;
   for (int i = tid(); i < rows * groups; i += nt()) {
     int out = i / groups, g = i % groups, lane = out % 64;
     const uint8_t *p = src + size_t(i) * 18;
-    uint8_t *tile = dst + (size_t(out / 64) * groups + g) * 1152;
+    size_t offset = routed ? expert_panel_base(out / 64, groups) + g * expertPanels * 1152
+                           : (size_t(out / 64) * groups + g) * 1152;
+    uint8_t *tile = dst + offset;
     reinterpret_cast<uint16_t *>(tile)[lane] = *reinterpret_cast<const uint16_t *>(p);
     uint4 result = {};
     uint32_t words[4];

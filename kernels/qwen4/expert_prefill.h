@@ -27,8 +27,8 @@ __device__ __forceinline__ void w4_expert_tile(const H *weights, Row *rows, cons
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024;
   int col = panel * Cols;
   const auto *base =
-      reinterpret_cast<const uint8_t *>(weights) + size_t((g.expert * N + col) / 64) * (K / 32) * 1152;
-  w4_tile<Rows, Cols>(base, K, ExpertOperands<Down, Width>{rows, g, col}, g.used);
+      reinterpret_cast<const uint8_t *>(weights) + expert_panel_base((g.expert * N + col) / 64, K / 32);
+  w4_tile<Rows, Cols, false, false, true>(base, K, ExpertOperands<Down, Width>{rows, g, col}, g.used);
 }
 template <bool Down, int Width, int Cols = 64>
 __device__ __forceinline__ void wide_w4(const H *weights, Row *rows, const int *plan) {

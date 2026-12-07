@@ -196,7 +196,7 @@ template <bool Down, int W, bool Cached, bool SingleRoute = false>
 __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pairs)[W], int used, int panel) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024;
   int col = 64 * panel + lane();
-  auto base = reinterpret_cast<const uint8_t *>(weights) + (size_t(expert * N + col) / 64) * (K / 32) * 1152;
+  auto base = reinterpret_cast<const uint8_t *>(weights) + expert_panel_base((expert * N + col) / 64, K / 32);
   float accum[W] = {};
   const int8_t *src[W];
 #pragma unroll
@@ -218,7 +218,7 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
       float scales[Burst];
 #pragma unroll
       for (int g = 0; g < Burst; g++) {
-        const auto *block = base + (k + g) * 1152;
+        const auto *block = base + (k + g) * expertPanels * 1152;
         packed[g] = reinterpret_cast<const uint4 *>(block + 128)[lane()];
         scales[g] = __half2float(reinterpret_cast<const H *>(block)[lane()]);
       }
@@ -248,7 +248,7 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
   } else {
 #pragma unroll 2
     for (int k = 0; k < K / 32; k++) {
-      const uint8_t *group = base + k * 1152;
+      const uint8_t *group = base + k * expertPanels * 1152;
       int j = col % 64;
       float s = __half2float(reinterpret_cast<const H *>(group)[j]);
       uint4 w = reinterpret_cast<const uint4 *>(group + 128)[j];

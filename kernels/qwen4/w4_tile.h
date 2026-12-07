@@ -11,7 +11,7 @@ __device__ __forceinline__ void store_w4(H *dst, float a, float b, float c, floa
 }
 // Expand four G32 groups per tile. Dense and routed projections use the same
 // integer dot products, FP32 group scaling, and FP16 rounding.
-template <int Rows, int Cols, bool MixControls = false, bool PackRows = false, class Operands>
+template <int Rows, int Cols, bool MixControls = false, bool PackRows = false, bool Routed = false, class Operands>
 __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operands &operands, int used) {
   constexpr int columnLanes = Rows == 8 ? 32 : 16, rowLanes = 256 / columnLanes;
   constexpr int nr = Cols / columnLanes, mr = Rows / rowLanes;
@@ -37,7 +37,9 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
         lc = 64 * pp + (ch % 32 / 2) * 4 + (ch / 32) * 2 + ch % 2;
         ch = feature % 64;
       }
-      const uint8_t *src = base + (panel * (K / 32) + block + group) * 1152;
+      static_assert(!Routed || (!MixControls && expertPanels % (Cols / 64) == 0));
+      int offset = Routed ? panel + (block + group) * expertPanels : panel * (K / 32) + block + group;
+      const uint8_t *src = base + offset * 1152;
       // Weight codes reside in VRAM. Keep their reads off the LDS wait counter.
       using GlobalPack = const uint32_t __attribute__((ext_vector_type(4), address_space(1)));
       auto codes = reinterpret_cast<GlobalPack *>(uintptr_t(src + 128));
