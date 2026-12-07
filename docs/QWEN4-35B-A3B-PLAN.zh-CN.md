@@ -10,6 +10,12 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### 默认递推的 320K 冷请求 · 提交 `a1e5535`
+
+使用同一条长请求，前缀缓存命中为零。327,680 个输入用时 178.41 秒，有效 prefill 为 1,836.69 tok/s。1,024 个输出用时 9.80 秒，有效 decode 为 104.37 tok/s。两阶段达到冻结上限的 31.94% 和 24.92%。468 轮验证接受 555 个草稿 token，提议数为 1,105。输出的全部 ID 与提交 `048dfa9` 相同。模型依次返回 amber、cobalt、orchid，并给出分步审计程序。显存峰值为 30,721.60 MiB，最低可用 RAM 为 6.17 GiB。
+
+Prefill 的 GDN、QSA、W4 MoE 和残差混合分别用时 49.18、48.68、39.52 和 28.39 秒。Decode 的 W4 MoE 和残差混合分别用时 1.82 和 1.74 秒。原始记录位于 `models/qwen4-bench/dense-g32-controls-long/`。本次仅复测默认递推的长请求。短请求沿用下方记录。
+
 ### 320K 分块 GDN 试验 · 提交 `a1e5535`
 
 在同一组三条请求上启用 `-gdn-chunk32`。每条请求的前缀缓存命中均为零。

@@ -28,7 +28,7 @@ def profile(directory, case, clock_hz):
     rows = Counter()
     durations = {"prefill": result["PrefillTime"] * 1e-9, "decode": result["DecodeTime"] * 1e-9}
     ticks = {p: Counter() for p in durations}
-    active = False
+    active = case == ""
     with (directory / "engine.log").open() as log:
         for line in log:
             if line.startswith("request "):
@@ -74,9 +74,10 @@ def profile(directory, case, clock_hz):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--case", choices=("long", "gpqa", "math"), default="long")
+    parser.add_argument("--case", choices=("long", "gpqa", "math", "single"), default="long",
+                        help="select single for runs made with -ids or -prompt")
     parser.add_argument("--clock-hz", type=float, default=25e6, help="GPU real-time counter frequency")
     args = parser.parse_args()
     if args.clock_hz <= 0:
         parser.error("clock frequency must be positive")
-    print(json.dumps(profile(args.directory, args.case, args.clock_hz), indent=2))
+    print(json.dumps(profile(args.directory, "" if args.case == "single" else args.case, args.clock_hz), indent=2))
