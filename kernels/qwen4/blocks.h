@@ -628,8 +628,15 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     if constexpr (!ProjectionReady) {
       if (dense_w4(l.w[GQKV]))
         prepare_dense<D>(r, r->panelInput, n, f, e);
-      target_projection<D, 8192>(l.w[GQKV], r, r->panelInput, r->a, n);
-      target_projection<D, 4096>(l.w[GZ], r, r->panelInput, r->b, n);
+#if QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
+      if (dense_w4(l.w[GQKV]))
+        gdn_verify_input<QWEN4_VERIFY_ROWS>(l, r);
+      else
+#endif
+      {
+        target_projection<D, 8192>(l.w[GQKV], r, r->panelInput, r->a, n);
+        target_projection<D, 4096>(l.w[GZ], r, r->panelInput, r->b, n);
+      }
       target_projection<D, 32>(l.w[GA], r, r->panelInput, r->alpha, n);
       target_projection<D, 32>(l.w[GB], r, r->panelInput, r->beta, n);
       sync(f, e);

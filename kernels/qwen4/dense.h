@@ -166,6 +166,66 @@ __device__ void dense_verify(const uint8_t *w, Row *r, float *out, int k, int m,
   else
     dense_short<Width, 32>(w, r, out, k, m, n, stride);
 }
+// A wave computes a tile of the QKV or Z projection. Keep the same K
+// partitions and four-way reduction as the workgroup verifier.
+template <int Width, int Columns>
+__device__ __forceinline__ void gdn_wave_columns(const H *weight, Row *rows, float *out, int panel) {
+  constexpr int groups = D / 32, parts = 64 / Columns;
+  int col = panel * Columns + lane() % Columns;
+  auto base = dense_bytes(weight) + size_t(col / 64) * groups * 1152;
+  float acc[Width] = {};
+#pragma unroll 2
+  for (int g = lane() / Columns; g < groups; g += parts) {
+    const auto *p = base + g * 1152;
+    uint4 packed = reinterpret_cast<const uint4 *>(p + 128)[col % 64];
+    uint32_t weights[] = {packed.x, packed.y, packed.z, packed.w};
+    float scale = __half2float(reinterpret_cast<const H *>(p)[col % 64]);
+#pragma unroll
+    for (int t = 0; t < Width; t++) {
+      const auto *input = reinterpret_cast<const uint4 *>(rows[t].denseInput + 32 * g);
+      uint4 lo = input[0], hi = input[1];
+      uint32_t activations[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+      int dot = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        dot = __builtin_amdgcn_sdot4((weights[j] << 4) & 0xf0f0f0f0u, activations[2 * j], dot, false);
+        dot = __builtin_amdgcn_sdot4(weights[j] & 0xf0f0f0f0u, activations[2 * j + 1], dot, false);
+      }
+      acc[t] = fmaf(float(dot), scale, acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < Width; t++) {
+    float value = acc[t];
+#pragma unroll
+    for (int shift = 8; shift >= Columns; shift /= 2)
+      value += __shfl_down(value, shift, 16);
+    value += __shfl_down(value, 16);
+    value += __shfl_down(value, 32);
+    if (lane() < Columns) {
+      float scale = rows[t].denseScale / 16.f;
+      // Match the existing QKV FP32 product and the Z mixed-precision store.
+      if constexpr (Columns == 8) {
+        float product;
+        asm("v_mul_f32 %0,%1,%2" : "=v"(product) : "v"(value), "v"(scale));
+        row(out, t)[col] = fp16(product);
+      } else {
+        uint32_t bits;
+        asm("v_fma_mixlo_f16 %0,%1,%2,0" : "=v"(bits) : "v"(value), "v"(scale));
+        row(out, t)[col] = __half2float(__ushort_as_half(uint16_t(bits)));
+      }
+    }
+  }
+}
+template <int Width> __device__ __noinline__ void gdn_verify_input(const Layer &layer, Row *rows) {
+  constexpr int qkvPanels = 8192 / 8, zPanels = 4096 / 4;
+  for (int job = wave(); job < qkvPanels + zPanels; job += waves()) {
+    if (job < qkvPanels)
+      gdn_wave_columns<Width, 8>(layer.w[GQKV], rows, rows->a, job);
+    else
+      gdn_wave_columns<Width, 4>(layer.w[GZ], rows, rows->b, job - qkvPanels);
+  }
+}
 struct DenseOperands {
   Row *rows;
   float *dst;
