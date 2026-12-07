@@ -168,6 +168,9 @@ __device__ __forceinline__ uint32_t sparse_value_pair(const SparsePrefillTile &t
 __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
   constexpr int T = 64, CachedHeads = 2;
   auto &tile = *reinterpret_cast<SparsePrefillTile *>(workgroup_scratch());
+  // These scales reside in device memory. Use gfx906 global half-word loads.
+  using GlobalScale = const uint16_t __attribute__((address_space(1)));
+  auto scales = reinterpret_cast<GlobalScale *>(uintptr_t(cache.scales));
   int lid = threadIdx.x, key = lid / 8, part = lid % 8;
   for (int job = blockIdx.x; job < run.count * 2; job += gridDim.x) {
     int t = job / 2, kvHead = job % 2, pos = run.start + t, groups = (pos + 1) / 4,
@@ -214,10 +217,10 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
           uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 1024 * u);
           reinterpret_cast<uint4 *>(tile.values[slot])[8 * u + part] =
               *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 256 + 1024 * u);
-          float keyScale = __half2float(cache.scales[off / 64 + 2 * u]);
+          float keyScale = __half2float(__ushort_as_half(scales[off / 64 + 2 * u]));
           if (!(part % 4))
             tile.valueScales[slot / 2][2 * u + part / 4][slot % 2] =
-                reinterpret_cast<const uint16_t *>(cache.scales)[off / 64 + 8 + 2 * u];
+                scales[off / 64 + 8 + 2 * u];
           uint32_t kw[] = {kp.x, kp.y, kp.z, kp.w}, keys[8];
 #pragma unroll
           for (int c = 0; c < 8; c++)

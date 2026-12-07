@@ -98,24 +98,28 @@ template <int Batch> __device__ __noinline__ void short_index_scores(Run &run, c
       for (int j = 0; j < 4; j++)
         key[b][j] = p[j * 4 + shard];
     }
+#pragma unroll 1
     for (int t = 0; t < run.count; t++) {
-      float score[Batch] = {};
+      float dots[4][Batch] = {};
 #pragma unroll
       for (int h = 0; h < 4; h++) {
-        float acc[Batch] = {};
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-          uint4 q = queries[t][h][4 * j + shard];
+          uint4 q = queries[t][h ^ shard][4 * j + shard];
 #pragma unroll
           for (int b = 0; b < Batch; b++)
-            acc[b] = packed_dot8(key[b][j], q, acc[b]);
+            dots[h][b] = packed_dot8(key[b][j], q, dots[h][b]);
         }
+      }
+      // Each quad owns one key. After the exchanges lane h owns query
+      // head h. Lane zero adds those four rectified scores in head order.
+      float score[Batch];
 #pragma unroll
-        for (int b = 0; b < Batch; b++) {
-          acc[b] += __shfl_down(acc[b], 2);
-          acc[b] += __shfl_down(acc[b], 1);
-          score[b] += fmaxf(0, acc[b]);
-        }
+      for (int b = 0; b < Batch; b++) {
+        float even = dots[0][b] + lane_move<0x4e>(dots[2][b]);
+        float odd = dots[1][b] + lane_move<0x4e>(dots[3][b]);
+        float value = fmaxf(0.f, even + lane_move<0xb1>(odd));
+        score[b] = ((value + lane_move<0x55>(value)) + lane_move<0xaa>(value)) + lane_move<0xff>(value);
       }
       if (!shard)
 #pragma unroll
