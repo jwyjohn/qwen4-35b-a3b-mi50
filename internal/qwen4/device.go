@@ -398,9 +398,12 @@ func (e *Engine) loadWeights(dir string) error {
 		width := t.Shape[len(t.Shape)-1]
 		rowBytes := uint64(width / 32 * 18)
 		if t.Format == "w4g32" && len(t.Shape) == 2 && t.Shape[0] < 64 {
-			continue // Narrow dense matrices keep their portable G32 rows.
-		}
-		if t.Format == "w4g32" && len(t.Shape) == 3 {
+			if !strings.HasSuffix(key, ".linear_attn.in_proj_a.weight") && !strings.HasSuffix(key, ".linear_attn.in_proj_b.weight") {
+				continue // Other narrow matrices use the portable G32 rows.
+			}
+			layout = 2 // Each GDN gate output exposes its 64 consecutive input groups to a wave.
+			alignRows = 1
+		} else if t.Format == "w4g32" && len(t.Shape) == 3 {
 			layout = 1 // Interleave eight panels. Keep each expert in one piece.
 			alignRows = t.Shape[1]
 		} else if t.Format != "w4g32" {

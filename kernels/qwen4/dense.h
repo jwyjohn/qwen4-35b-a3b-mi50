@@ -81,7 +81,7 @@ __device__ __forceinline__ uint32_t narrow_codes(uint32_t v) {
   return ((v << 4) & 0xf0u) | ((v << 8) & 0xf000u) | ((v << 12) & 0xf00000u) | ((v << 16) & 0xf0000000u);
 }
 
-// Gate matrices with fewer than 64 outputs keep their portable nibble layout.
+// The residual injection and shared-expert gate use the portable G32 layout.
 __device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *out, int k, int m, int n,
                                             int firstWave = 0) {
   for (int task = wave() - firstWave; task < n * m; task += waves()) {
@@ -104,21 +104,22 @@ __device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *ou
   }
 }
 
-// A wave shares one gate column across four prefill positions. Each lane
-// owns the same G32 group as in the one-row reduction.
-__device__ __noinline__ void gdn_prefill_gates(const Layer &layer, Row *rows, int count) {
-  constexpr int batch = 4, heads = 32, columns = 2 * heads;
+// Each lane owns one G32 group. A wave shares its packed gate weights across consecutive rows.
+template <int batch>
+__device__ __noinline__ void gdn_gates(const Layer &layer, Row *rows, int count) {
+  constexpr int heads = 32, columns = 2 * heads;
   static_assert(D / 32 == 64);
   for (int job = wave(); job < ((count + batch - 1) / batch) * columns; job += waves()) {
     int column = job % columns, first = job / columns * batch;
-    const auto *base = dense_bytes(layer.w[column < heads ? GA : GB]);
-    const auto *group = base + ((column % heads) * (D / 32) + lane()) * 18;
-    const auto *codes = reinterpret_cast<const uint16_t *>(group + 2);
-    uint32_t weights[8];
+    const auto *base = dense_bytes(layer.w[column < heads ? GA : GB]) + (column % heads) * 1152;
+    uint4 packed = reinterpret_cast<const uint4 *>(base + 128)[lane()];
+    uint32_t codes[] = {packed.x, packed.y, packed.z, packed.w}, weights[8];
 #pragma unroll
-    for (int j = 0; j < 8; j++)
-      weights[j] = narrow_codes(codes[j]);
-    float scale = __half2float(*reinterpret_cast<const H *>(group));
+    for (int j = 0; j < 4; j++) {
+      weights[2 * j] = (codes[j] << 4) & 0xf0f0f0f0u;
+      weights[2 * j + 1] = codes[j] & 0xf0f0f0f0u;
+    }
+    float scale = __half2float(reinterpret_cast<const H *>(base)[lane()]);
 #pragma unroll
     for (int step = 0; step < batch; step++) {
       int t = first + step;

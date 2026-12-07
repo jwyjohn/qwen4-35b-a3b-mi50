@@ -946,8 +946,12 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
         target_projection<D, 8192>(l.w[GQKV], r, r->panelInput, r->a, n);
         target_projection<D, 4096>(l.w[GZ], r, r->panelInput, r->b, n);
       }
-      target_projection<D, 32>(l.w[GA], r, r->panelInput, r->alpha, n);
-      target_projection<D, 32>(l.w[GB], r, r->panelInput, r->beta, n);
+      if (dense_w4(l.w[GQKV]))
+        gdn_gates<1>(l, r, n);
+      else {
+        small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
+        small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
+      }
       sync(f, e);
     }
     mark_stage(run, layer, 0);

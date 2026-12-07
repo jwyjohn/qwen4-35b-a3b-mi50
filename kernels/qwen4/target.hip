@@ -143,9 +143,9 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
       } else {
         if (Span && dense_w4(layer.w[GQKV]) && (ProjectGDN || run.count >= 256)) {
           prepare_dense<D>(r, r->panelInput, run.count, run.barrier, epoch);
-          gdn_prefill_gates(layer, r, run.count);
           if constexpr (ProjectGDN)
             return;
+          gdn_gates<4>(layer, r, run.count);
           project_w4_input(layer, run);
           sync(run.barrier, epoch);
           gdn<ChunkGDN, false, true>(layer, run, i, epoch);
@@ -197,6 +197,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_prefill_span(Run run)
 // The first span embeds the input. Later spans resume after state propagation
 // or sparse attention. Both entries use the target megakernel's resident grid.
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_project_w4(Run run, const int *, uint64_t convolve) {
+  gdn_gates<16>(run.target->layers[run.first], run.r, run.count);
   if (convolve)
     project_w4_input<true>(run.target->layers[run.first], run);
   else
@@ -304,15 +305,22 @@ extern "C" __global__ void qwen4_rollback(Cache *cache, const H *snapshot, const
   }
 }
 
-// Reorder G32 weights inside each 64-output panel once at load time. A byte
+// Pack 64 G32 records into coalesced scale and code arrays at load time. A byte
 // holds the same byte lane of two DOT4 operands, one in each nibble.
-extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width, int routed) {
+extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width, int layout) {
   int groups = width / 32;
   for (int i = tid(); i < rows * groups; i += nt()) {
     int out = i / groups, g = i % groups, lane = out % 64;
     const uint8_t *p = src + size_t(i) * 18;
-    size_t offset = routed ? expert_panel_base(out / 64, groups) + g * expertPanels * 1152
-                           : (size_t(out / 64) * groups + g) * 1152;
+    size_t offset;
+    if (layout == 2) {
+      // Each 2,048-channel GDN gate row contains 64 G32 groups.
+      offset = size_t(out) * 1152;
+      lane = g;
+    } else if (layout == 1)
+      offset = expert_panel_base(out / 64, groups) + g * expertPanels * 1152;
+    else
+      offset = (size_t(out / 64) * groups + g) * 1152;
     uint8_t *tile = dst + offset;
     reinterpret_cast<uint16_t *>(tile)[lane] = *reinterpret_cast<const uint16_t *>(p);
     uint4 result = {};
