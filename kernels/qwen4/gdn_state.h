@@ -34,9 +34,7 @@ __device__ void gdn_recurrent(Run &run, H *state, int idx) {
           st[c][j] *= alpha;
           pred = fmaf(st[c][j], kv[j], pred);
         }
-#pragma unroll
-        for (int offset = lanes / 2; offset; offset /= 2)
-          pred += __shfl_xor(pred, offset);
+        pred = row_sum(pred);
         float d = (r.gu[4096 + col + c] - pred) * beta, out = 0;
 #pragma unroll
         for (int j = 0; j < keys; j++) {
@@ -44,9 +42,7 @@ __device__ void gdn_recurrent(Run &run, H *state, int idx) {
           st[c][j] = next;
           out = fmaf(next, qv[j], out);
         }
-#pragma unroll
-        for (int offset = lanes / 2; offset; offset /= 2)
-          out += __shfl_xor(out, offset);
+        out = row_sum(out);
         if (!sub) {
           r.c[col + c] = fp16(out * rsqrtf(128.f));
           if (run.verify)

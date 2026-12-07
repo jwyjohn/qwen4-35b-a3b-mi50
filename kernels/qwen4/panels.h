@@ -216,6 +216,10 @@ __device__ __forceinline__ void short_projection(const H *w, const uint32_t *x, 
 // fill the card. Assign independent K stripes and merge their FP32 results.
 constexpr int controlSplits = 8;
 constexpr int shortControlSplits = 16;
+constexpr int wideControlSplits = 32;
+__device__ int control_splits(int rows) {
+  return rows < 16 ? shortControlSplits : rows >= 64 ? wideControlSplits : controlSplits;
+}
 template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
   constexpr int K = 8192, M = 256, C = 16, S = shortControlSplits, span = K / S / 8;
   int lid = threadIdx.x, waveIn = lid / 64, channel = lane() % C, part = lid / C;
@@ -258,7 +262,9 @@ template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
   }
 }
 __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
-  if (n >= 16)
+  if (n >= 64)
+    panel_gemm<64, wideControlSplits>(w, r->panelInput, r->a, 8192, 256, n);
+  else if (n >= 16)
     panel_gemm<32, controlSplits>(w, r->panelInput, r->a, 8192, 256, n);
   else if (n == 1)
     small_control<1>(w, r, n);

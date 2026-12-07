@@ -60,7 +60,7 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     int j = 2 * (i % 128);
     float lo = 0, hi = 0;
 #pragma unroll
-    for (int p = 0; p < (n < 16 ? shortControlSplits : controlSplits); p++) {
+    for (int p = 0; p < control_splits(n); p++) {
       lo += v.a[p * 256 + j];
       hi += v.a[p * 256 + j + 1];
     }
@@ -202,7 +202,7 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     for (int i = tid(); i < n * 8; i += nt())
       run.routes[layer * n * 8 + i] = uint8_t(r[i / 8].ids[i % 8]);
   linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
-  bool wide = n >= (high ? 512 : 192);
+  bool wide = n >= 192;
   if (n >= 4) {
     if (!high && n >= 1024)
       group_experts<32>(r, n, plan);

@@ -58,7 +58,8 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
           uint32_t perm = c & 1 ? 0x04030402u : 0x04010400u;
           keys[c] = unpack_i8_pair(kw[c / 2] ^ 0x80808080u, perm);
           auto v = __builtin_bit_cast(HalfPair, unpack_i8_pair(vw[c / 2] ^ 0x80808080u, perm));
-          uint32_t a = __builtin_bit_cast(uint32_t, v *sv), b = __shfl_xor(a, 8);
+          uint32_t a = __builtin_bit_cast(uint32_t, v *sv),
+                   b = __builtin_amdgcn_mov_dpp(a, 0x108, 15, 15, true);
           if (!(key & 1)) {
             int pos = u * 128 + part * 16 + c * 2;
             val[key / 2][pos] = __builtin_amdgcn_perm(b, a, 0x05040100u);
@@ -77,22 +78,26 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
 #pragma unroll
       for (int h = 0; h < 8; h++) {
         float d = sums[h];
-        d += __shfl_xor(d, 4);
-        d += __shfl_xor(d, 2);
-        d += __shfl_xor(d, 1);
+        d += lane_move<0x104>(d);
+        d += lane_move<0x102>(d);
+        d += lane_move<0x101>(d);
         if (!part)
           scores[h][key] = j < end ? d / 16.f : -INFINITY;
       }
       __syncthreads();
       int h = lid / 32, c = lid % 32;
-      float d = scores[h][c], mx = d;
-#pragma unroll
-      for (int k = 16; k; k /= 2)
-        mx = fmaxf(mx, __shfl_xor(mx, k));
-      float old = peak[h], m = fmaxf(old, mx), v = expf(d - m), total = v, next = __shfl_xor(v, 1);
-#pragma unroll
-      for (int k = 16; k; k /= 2)
-        total += __shfl_xor(total, k);
+      float d = scores[h][c], mx = fmaxf(d, __shfl_xor(d, 16));
+      mx = fmaxf(mx, lane_move<0x118>(mx));
+      mx = fmaxf(mx, lane_move<0x114>(mx));
+      mx = fmaxf(mx, lane_move<0x112>(mx));
+      mx = fmaxf(mx, lane_move<0x111>(mx));
+      mx = last_in_row(mx);
+      float old = peak[h], m = fmaxf(old, mx), v = expf(d - m), total = v, next = lane_move<0x101>(v);
+      total += __shfl_xor(total, 16);
+      total += lane_move<0x108>(total);
+      total += lane_move<0x104>(total);
+      total += lane_move<0x102>(total);
+      total += lane_move<0x101>(total);
       if (!(c & 1))
         prob[h][c / 2] = halfPair(v, next);
       if (!c) {

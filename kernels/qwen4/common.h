@@ -85,15 +85,38 @@ __device__ void mark_stage(Run &run, int layer, int stage) {
   if (run.ticks && !tid())
     run.ticks[240 + 4 * layer + stage] = __builtin_amdgcn_s_memrealtime();
 }
+// gfx906 DPP moves values between lanes of a 16-lane row. The shifts
+// keep the original reduction order. The final swizzle selects its last lane.
+template <int Control> __device__ __forceinline__ float lane_move(float x) {
+  return __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), Control, 15, 15, true));
+}
+__device__ float last_in_row(float x) {
+  return __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(x), 0x1f0));
+}
+__device__ float row_sum(float x) {
+  x += lane_move<0x118>(x);
+  x += lane_move<0x114>(x);
+  x += lane_move<0x112>(x);
+  x += lane_move<0x111>(x);
+  return last_in_row(x);
+}
 __device__ float sum(float x) {
-  for (int s = 32; s; s >>= 1)
-    x += __shfl_down(x, s);
-  return __shfl(x, 0);
+  x += __shfl_down(x, 32);
+  x += __shfl_down(x, 16);
+  x += lane_move<0x108>(x);
+  x += lane_move<0x104>(x);
+  x += lane_move<0x102>(x);
+  x += lane_move<0x101>(x);
+  return __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(x)));
 }
 __device__ float maxval(float x) {
-  for (int s = 32; s; s >>= 1)
-    x = fmaxf(x, __shfl_down(x, s));
-  return __shfl(x, 0);
+  x = fmaxf(x, __shfl_down(x, 32));
+  x = fmaxf(x, __shfl_down(x, 16));
+  x = fmaxf(x, lane_move<0x108>(x));
+  x = fmaxf(x, lane_move<0x104>(x));
+  x = fmaxf(x, lane_move<0x102>(x));
+  x = fmaxf(x, lane_move<0x101>(x));
+  return __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(x)));
 }
 __device__ float sig(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ float silu(float x) { return x * sig(x); }
