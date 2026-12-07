@@ -56,9 +56,26 @@ __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int coun
   int lid = threadIdx.x, ch = lane() % cols, shard = lane() / cols, stream = lid / 64;
   auto inputs = reinterpret_cast<uint4(*)[chunks]>(workgroup_scratch());
   auto gate = reinterpret_cast<float(*)[Width][cols]>(inputs + Width);
-  for (int j = lid; j < count * chunks; j += 256)
-    inputs[j / chunks][j % chunks] = W4 ? reinterpret_cast<const uint4 *>(rows[j / chunks].denseInput)[j % chunks]
-                                        : reinterpret_cast<const uint4 *>(rows[j / chunks].mix)[j % chunks];
+  auto scales = reinterpret_cast<float *>(gate + 4);
+  if constexpr (W4) {
+    // Each wave quantizes a complete 256-channel input in its own workgroup.
+    // All four residual streams then read the same codes and scale from LDS.
+    for (int t = stream; t < count; t += 4) {
+      uint2 raw = reinterpret_cast<const uint2 *>(rows[t].panelInput)[lane()];
+      auto lo = __half22float2(*reinterpret_cast<const __half2 *>(&raw.x));
+      auto hi = __half22float2(*reinterpret_cast<const __half2 *>(&raw.y));
+      float peak = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
+      float scale = maxval(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+      if (!lane())
+        scales[t] = scale;
+      reinterpret_cast<uint32_t *>(inputs[t])[lane()] =
+          quantized_byte(lo.x, inv) | (uint32_t(quantized_byte(lo.y, inv)) << 8) |
+          (uint32_t(quantized_byte(hi.x, inv)) << 16) | (uint32_t(quantized_byte(hi.y, inv)) << 24);
+    }
+  } else {
+    for (int j = lid; j < count * chunks; j += 256)
+      inputs[j / chunks][j % chunks] = reinterpret_cast<const uint4 *>(rows[j / chunks].mix)[j % chunks];
+  }
   __syncthreads();
   for (int tile = blockIdx.x; tile < D / cols; tile += gridDim.x) {
     int feature = tile * cols + ch;
@@ -94,7 +111,7 @@ __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int coun
 #pragma unroll
         for (int shift = cols; shift < 64; shift *= 2)
           acc += __shfl_down(acc, shift);
-        acc *= rows[t].denseScale / 16.f;
+        acc *= scales[t] / 16.f;
       } else {
 #pragma unroll
         for (int k = 0; k < 4; k++)
@@ -209,12 +226,10 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
       r[i / 4].inject[i % 4] = fp16(2 * sig(.25f * r[i / 4].inject[i % 4]));
   sync(f, e);
   if (n <= 8) {
-    if (quantized) {
-      prepare_dense<256>(r, r->panelInput, n, f, e);
-      short_control_up<true>(l.w[base+2],r,n);
-    } else {
-      short_control_up<false>(l.w[base+2],r,n);
-    }
+    if (quantized)
+      short_control_up<true>(l.w[base + 2], r, n);
+    else
+      short_control_up<false>(l.w[base + 2], r, n);
     sync(f, e);
     return;
   }
