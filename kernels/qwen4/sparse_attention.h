@@ -8,6 +8,11 @@ __device__ uint32_t unpack_i8_pair(uint32_t biased, uint32_t perm) {
   HalfPair h = __builtin_bit_cast(HalfPair, __builtin_amdgcn_perm(0x64646464u, biased, perm));
   return __builtin_bit_cast(uint32_t, h - HalfPair{1152, 1152});
 }
+// QSA selects four consecutive positions. Keep a 64-channel group for all
+// four positions together. Each row retains its own INT8 scale.
+__device__ __forceinline__ size_t qsa_kv_group(int position, int head, int kind, int group) {
+  return size_t(position / 4) * 4096 + head * 2048 + group * 512 + kind * 256 + (position % 4) * 64;
+}
 // Eight lanes load one selected key for all eight GQA heads. Multiply by the
 // trained G64 scale after each partial dot. This keeps FP16 queries and reads
 // each INT8 value once. Neighboring queries can select different key sets.
@@ -44,11 +49,12 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
               : groups <= 512 ? j
                               : 4 * run.selected[t * 512 + j / 4] + j % 4;
       size_t off = size_t(p) * 1024 + kvHead * 256 + part * 16;
+      size_t keyOffset = qsa_kv_group(p, kvHead, 0, part / 4) + (part % 4) * 16;
       float sums[8] = {};
 #pragma unroll
       for (int u = 0; u < 2; u++) {
-        uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + off + 128 * u);
-        uint4 vp = *reinterpret_cast<const uint4 *>(cache.kv + off + 512 + 128 * u);
+        uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 1024 * u);
+        uint4 vp = *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 256 + 1024 * u);
         float sk = __half2float(cache.scales[off / 64 + 2 * u]);
         uint32_t sb = reinterpret_cast<const uint16_t *>(cache.scales)[off / 64 + 8 + 2 * u];
         HalfPair sv = __builtin_bit_cast(HalfPair, sb | (sb << 16));
@@ -196,12 +202,13 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
                 : groups <= 512 ? j
                                 : 4 * run.selected[t * 512 + j / 4] + j % 4;
         size_t off = size_t(p) * 1024 + kvHead * 256 + part * 16;
+        size_t keyOffset = qsa_kv_group(p, kvHead, 0, part / 4) + (part % 4) * 16;
         float dots[8] = {};
 #pragma unroll
         for (int u = 0; u < 2; u++) {
-          uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + off + 128 * u);
+          uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 1024 * u);
           reinterpret_cast<uint4 *>(tile.values[slot])[8 * u + part] =
-              *reinterpret_cast<const uint4 *>(cache.kv + off + 512 + 128 * u);
+              *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 256 + 1024 * u);
           float keyScale = __half2float(cache.scales[off / 64 + 2 * u]);
           if (!(part % 4))
             tile.valueScales[slot / 2][2 * u + part / 4][slot % 2] =

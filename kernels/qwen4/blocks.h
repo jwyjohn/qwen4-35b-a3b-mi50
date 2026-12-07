@@ -612,16 +612,27 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     run.ticks[440 + layer * 4 + 1] = __builtin_amdgcn_s_memrealtime();
   // The routed gate/up projection has consumed the original A8 input.
   // The shared down projection can now use the same storage.
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+  // The routed product and the shared input occupy separate buffers. Publish
+  // both at the barrier inside prepare_dense before either down projection.
+  if (!high)
+    quantize_expert_activation(r, n);
+#endif
   if (dense_w4(l.w[SD])) {
     prepare_dense<512>(r, sharedInput, n, f, e);
     target_projection<512, D>(l.w[SD], r, sharedInput, r->so, n);
   }
   if (!high) {
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+    if (!dense_w4(l.w[SD]))
+      sync(f, e);
+#else
     if (n <= 8)
       quantize_expert_activation(r, n);
     else
       quantize_prompt_experts(r, n);
     sync(f, e);
+#endif
   } else {
     for (int i = tid(); i < n * 8 * 512; i += nt()) {
       Row &a = r[i / (8 * 512)];

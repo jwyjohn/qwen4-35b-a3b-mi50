@@ -132,7 +132,8 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
     float s = fp16(maxval(fabsf(v[j])) / 127.f);
     if (!j)
       cache.scales[tile] = H(s);
-    cache.kv[tile * 64 + j] = s ? int8_t(rintf(fminf(127.f, fmaxf(-127.f, v[j] / s)))) : 0;
+    size_t offset = qsa_kv_group(run.start + t, k / 4, chunk / 8, k % 4);
+    cache.kv[offset + j] = s ? int8_t(rintf(fminf(127.f, fmaxf(-127.f, v[j] / s)))) : 0;
   }
   int firstGroup = run.start / 4, endGroup = (run.start + n) / 4;
   for (int g = firstGroup + wave(); g < endGroup; g += waves()) {

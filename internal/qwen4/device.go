@@ -527,7 +527,7 @@ func NewWithOptions(dir string, capacity, tile, cacheBytes int, options Options)
 	words = []uint64{base, base + state, base + state + conv}
 	stride := (capacity + 3) / 4
 	for i := 0; i < 10; i++ {
-		words = append(words, alloc(uint64(capacity)*1024, kfd.VRAM).VA, alloc(uint64(capacity)*32, kfd.VRAM).VA, alloc(uint64(stride)*256, kfd.VRAM).VA, base+state+conv+pleTail+uint64(i*4*128*4))
+		words = append(words, alloc(uint64(stride)*4096, kfd.VRAM).VA, alloc(uint64(capacity)*32, kfd.VRAM).VA, alloc(uint64(stride)*256, kfd.VRAM).VA, base+state+conv+pleTail+uint64(i*4*128*4))
 	}
 	if uint64(len(words)*8) != g.shape[2] {
 		return nil, fmt.Errorf("cache descriptor size mismatch")
