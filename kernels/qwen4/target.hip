@@ -88,8 +88,7 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
       } else {
         if (Span && dense_w4(layer.w[GQKV]) && (ProjectGDN || run.count >= 256)) {
           prepare_dense<D>(r, r->panelInput, run.count, run.barrier, epoch);
-          target_projection<D, 32>(layer.w[GA], r, r->panelInput, r->alpha, run.count);
-          target_projection<D, 32>(layer.w[GB], r, r->panelInput, r->beta, run.count);
+          gdn_prefill_gates(layer, r, run.count);
           if constexpr (ProjectGDN)
             return;
           project_w4_input(layer, run);

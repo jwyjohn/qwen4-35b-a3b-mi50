@@ -10,6 +10,12 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### GDN 门控和 MoE 路由的分项测量
+
+长输入的 GDN 门控让一个 wave 在四个位置上复用同一组 W4 权重。第 2 层处理 7,168 个位置时，GDN 输入阶段的中位耗时从 15.30 降至 14.60 毫秒。整层从 74.15 降至 73.04 毫秒。917,504 个抽样 FP32 残差值和全部 524,288 个 FP16 末态值均逐字节相同。
+
+短验证的 MoE 路由按原顺序对八个权重求和，再由八条 lane 写出专家编号和归一化权重。以同一份 320K 前缀回放 1,024 个输出，验证宽度上限为四行。共享专家与路由合计从 0.812 降至 0.758 秒，回放 decode 从 87.73 升至 89.59 tok/s。两次均验证 465 轮，接受 558 个草稿 token，输出 ID 全部相同。该回放只计 decode。下一表记录改动前的三条零前缀缓存请求。
+
 ### 三行与四行 GDN 验证 · 提交 `38761ca`
 
 | 固定请求 | 新输入 / 输出 token | 有效 prefill tok/s | 有效 decode tok/s | DFlash2 接受 / 提议 | 验证轮数 |

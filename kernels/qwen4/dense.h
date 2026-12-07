@@ -75,6 +75,11 @@ __device__ __noinline__ void prepare_dense(Row *r, const uint32_t *packed, int n
   sync(flags, epoch);
 }
 
+// Expand four signed nibbles into the upper halves of four signed bytes.
+__device__ __forceinline__ uint32_t narrow_codes(uint32_t v) {
+  return ((v << 4) & 0xf0u) | ((v << 8) & 0xf000u) | ((v << 12) & 0xf00000u) | ((v << 16) & 0xf0000000u);
+}
+
 // Gate matrices with fewer than 64 outputs keep their portable nibble layout.
 __device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *out, int k, int m, int n) {
   for (int task = wave(); task < n * m; task += waves()) {
@@ -87,17 +92,50 @@ __device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *ou
       int dot = 0;
 #pragma unroll
       for (int j = 0; j < 8; j++) {
-        uint32_t v = codes[j];
-        // Place four signed nibbles in the high halves of four signed bytes.
-        uint32_t bytes =
-            ((v << 4) & 0xf0u) | ((v << 8) & 0xf000u) | ((v << 12) & 0xf00000u) | ((v << 16) & 0xf0000000u);
-        dot = __builtin_amdgcn_sdot4(input[j], bytes, dot, false);
+        dot = __builtin_amdgcn_sdot4(input[j], narrow_codes(codes[j]), dot, false);
       }
       acc = fmaf(float(dot), __half2float(*reinterpret_cast<const H *>(w)), acc);
     }
     acc = sum(acc);
     if (!lane())
       row(out, t)[c] = fp16(acc * (r[t].denseScale / 16.f));
+  }
+}
+
+// A wave shares one gate column across four prefill positions. Each lane
+// owns the same G32 group as in the one-row reduction.
+__device__ __noinline__ void gdn_prefill_gates(const Layer &layer, Row *rows, int count) {
+  constexpr int batch = 4, heads = 32, columns = 2 * heads;
+  static_assert(D / 32 == 64);
+  for (int job = wave(); job < ((count + batch - 1) / batch) * columns; job += waves()) {
+    int column = job % columns, first = job / columns * batch;
+    const auto *base = dense_bytes(layer.w[column < heads ? GA : GB]);
+    const auto *group = base + ((column % heads) * (D / 32) + lane()) * 18;
+    const auto *codes = reinterpret_cast<const uint16_t *>(group + 2);
+    uint32_t weights[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      weights[j] = narrow_codes(codes[j]);
+    float scale = __half2float(*reinterpret_cast<const H *>(group));
+#pragma unroll
+    for (int step = 0; step < batch; step++) {
+      int t = first + step;
+      if (t >= count)
+        break;
+      Row &row = rows[t];
+      const auto *input = reinterpret_cast<const uint4 *>(row.denseInput + 32 * lane());
+      uint4 lo = input[0], hi = input[1];
+      uint32_t values[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+      int dot = 0;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        dot = __builtin_amdgcn_sdot4(values[j], weights[j], dot, false);
+      float value = sum(float(dot) * scale);
+      if (!lane()) {
+        float *output = column < heads ? row.alpha : row.beta;
+        output[column % heads] = fp16(value * (row.denseScale / 16.f));
+      }
+    }
   }
 }
 

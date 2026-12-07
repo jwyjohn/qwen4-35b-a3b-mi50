@@ -370,29 +370,33 @@ __device__ void select_verifier_experts(Row &a) {
     int id = 64 * j + lane();
     scores[j] = ranked_router_score(a.route[id], id);
   }
-  float z = 0, m = 0;
+  // Keep the rank in its output lane. Publish all eight weights together.
+  unsigned winner = scores[0];
+#pragma unroll
   for (int k = 0; k < 8; k++) {
-    unsigned x = max(max(scores[0], scores[1]), max(scores[2], scores[3]));
-    x = unsigned(maxval(float(x)));
-    unsigned id = 255 - (x & 255), ord = x >> 8;
-    float top = __half2float(__ushort_as_half(uint16_t(ord & 0x8000 ? ord ^ 0x8000 : ~ord)));
-    for (int j = 0; j < 4; j++)
-      if (scores[j] == x)
-        scores[j] = 0;
-    if (!k)
-      m = top;
-    float v = expf(top - m);
-    z += v;
-    if (!lane()) {
-      a.ids[k] = id;
-      a.ew[k] = v;
-    }
+    unsigned best = max(max(scores[0], scores[1]), max(scores[2], scores[3]));
+    best = unsigned(maxval(float(best)));
+    if (lane() == k)
+      winner = best;
+    if (k != 7)
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        if (scores[j] == best)
+          scores[j] = 0;
   }
-  if (!lane()) {
-    for (int j = 0; j < 8; j++)
-      a.ew[j] = fp16(a.ew[j] / z);
+  unsigned ord = winner >> 8;
+  float score = __half2float(__ushort_as_half(uint16_t(ord & 0x8000 ? ord ^ 0x8000 : ~ord)));
+  float top = __shfl(score, 0);
+  float weight = expf(score - top), z = 0;
+#pragma unroll
+  for (int k = 0; k < 8; k++)
+    z += __shfl(weight, k);
+  if (lane() < 8) {
+    a.ids[lane()] = 255 - (winner & 255);
+    a.ew[lane()] = fp16(weight / z);
+  }
+  if (!lane())
     a.sharedGate = sig(a.sharedGate);
-  }
 }
 __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   verifier_rows(run.count);
