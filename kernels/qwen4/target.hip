@@ -59,6 +59,8 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
     if (firstRowMap) {
       // The FP16 control projections select their long-input reduction at 1024 rows.
       embed_rows(r, run.emb, max(1024, firstRowMap[0]), firstRowMap + 1, firstRowMap[0]);
+    } else if constexpr (Span) {
+      embed_rows(r, run.emb, run.count);
     } else {
       for (int i = tid(); i < run.count * 4 * D; i += nt()) {
         int t = i / (4 * D);
