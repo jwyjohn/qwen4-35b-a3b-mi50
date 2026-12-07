@@ -81,6 +81,10 @@ func (e *Engram) Gather(h History, ids []int32, out []byte) (History, error) {
 		}
 	}
 	workers := min(16, max(1, len(ids)))
+	if len(ids) <= 8 {
+		// Each verifier row can require 16 independent NVMe reads.
+		workers = min(32, max(1, 8*len(ids)))
+	}
 	buckets := make([][]lookup, workers)
 	next := h
 	for i, id := range ids {
@@ -128,7 +132,9 @@ func (e *Engram) Gather(h History, ids []int32, out []byte) (History, error) {
 	}
 	var wg sync.WaitGroup
 	for i := 1; i < workers; i++ {
-		wg.Go(func() { read(i) })
+		if len(buckets[i]) != 0 {
+			wg.Go(func() { read(i) })
+		}
 	}
 	read(0)
 	wg.Wait()

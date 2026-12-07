@@ -81,8 +81,9 @@ __device__ __forceinline__ uint32_t narrow_codes(uint32_t v) {
 }
 
 // Gate matrices with fewer than 64 outputs keep their portable nibble layout.
-__device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *out, int k, int m, int n) {
-  for (int task = wave(); task < n * m; task += waves()) {
+__device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *out, int k, int m, int n,
+                                            int firstWave = 0) {
+  for (int task = wave() - firstWave; task < n * m; task += waves()) {
     int t = task / m, c = task % m;
     float acc = 0;
     for (int g = lane(); g < k / 32; g += 64) {

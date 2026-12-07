@@ -164,14 +164,27 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
   sync(f, e);
   const bool quantized = dense_w4(l.w[base + 1]);
   auto control = reinterpret_cast<const uint32_t *>(r->controlNorm);
+  // The 256-channel down projection uses four outputs per workgroup at short widths.
+  // Let the remaining workgroups compute the four injection coefficients concurrently.
+  constexpr int downGroups = 256 / 4;
+#ifdef QWEN4_VERIFY_ROWS
+  bool splitControls = n <= 8 && quantized && inject && dense_w4(l.w[base + 3]) && gridDim.x >= downGroups + n;
+#else
+  constexpr bool splitControls = false;
+#endif
   if (quantized) {
     prepare_dense<4 * D>(r, control, n, f, e);
-    dense_project(l.w[base + 1], r, r->a, 4 * D, 256, n);
+    if (!splitControls || blockIdx.x < downGroups)
+      dense_project(l.w[base + 1], r, r->a, 4 * D, 256, n);
   } else {
     control_down(l.w[base + 1], r, n);
   }
-  if (inject)
+  if (splitControls) {
+    if (blockIdx.x >= downGroups)
+      dense_narrow(dense_bytes(l.w[base + 3]), r, r->inject, 4 * D, 4, n, downGroups * NW);
+  } else if (inject) {
     target_projection<4 * D, 4>(l.w[base + 3], r, control, r->inject, n);
+  }
   sync(f, e);
   for (int i = tid(); i < n * 128; i += nt()) {
     Row &v = r[i / 128];
