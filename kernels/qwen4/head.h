@@ -122,10 +122,10 @@ __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uin
   if (n == 1)
     head_dispatch<1>(w, r, n, logits, winners, f, e);
   else if (n <= 4)
-    head_dispatch<4>(w, r, n, logits, winners, f, e);
+    head_dispatch<verifier_width(4)>(w, r, n, logits, winners, f, e);
   else if (n == 7)
-    head_dispatch<7>(w, r, n, logits, winners, f, e);
+    head_dispatch<verifier_width(7)>(w, r, n, logits, winners, f, e);
   else
-    head_dispatch<8>(w, r, n, logits, winners, f, e);
+    head_dispatch<verifier_width(8)>(w, r, n, logits, winners, f, e);
 }
 } // namespace q4

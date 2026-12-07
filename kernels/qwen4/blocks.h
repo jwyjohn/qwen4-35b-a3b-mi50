@@ -154,9 +154,9 @@ __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_
     if (n == 1)
       verifier_control_up<1>(l.w[base + 2], r, n);
     else if (n <= 4)
-      verifier_control_up<4>(l.w[base + 2], r, n);
+      verifier_control_up<verifier_width(4)>(l.w[base + 2], r, n);
     else
-      verifier_control_up<8>(l.w[base + 2], r, n);
+      verifier_control_up<verifier_width(8)>(l.w[base + 2], r, n);
     sync(f, e);
     return;
   }

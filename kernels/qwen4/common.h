@@ -13,6 +13,14 @@ __device__ __forceinline__ void verifier_rows(int rows) {
   __builtin_assume(rows == QWEN4_VERIFY_ROWS);
 #endif
 }
+// A fixed verifier has exactly this many rows in its projections and output head.
+constexpr int verifier_width(int fallback) {
+#if defined(QWEN4_VERIFY_ROWS) && QWEN4_VERIFY_ROWS != 4 && QWEN4_VERIFY_ROWS != 8
+  return QWEN4_VERIFY_ROWS;
+#else
+  return fallback;
+#endif
+}
 enum Field {
 #define W(sym, name) sym,
 #include "layer.def"

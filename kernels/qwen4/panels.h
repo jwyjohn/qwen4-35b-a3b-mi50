@@ -346,9 +346,9 @@ __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
   else if (n == 1)
     small_control<1>(w, r, n);
   else if (n <= 4)
-    small_control<4>(w, r, n);
+    small_control<verifier_width(4)>(w, r, n);
   else
-    small_control<8>(w, r, n);
+    small_control<verifier_width(8)>(w, r, n);
 }
 // A verifier block shares one 512-value activation stripe across four waves.
 template <int Width>
@@ -481,28 +481,28 @@ __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *
     if (rows == 1)
       panel_short<1, 4, false, 64>(w, x, out, n, m, rows);
     else if (rows <= 4)
-      panel_short<4, 4, false, 64, true>(w, x, out, n, m, rows);
+      panel_short<verifier_width(4), 4, false, 64, true>(w, x, out, n, m, rows);
     else
-      panel_short<8, 4, false, 64, true>(w, x, out, n, m, rows);
+      panel_short<verifier_width(8), 4, false, 64, true>(w, x, out, n, m, rows);
   } else if (rows < 16 && n >= 512 && m >= 2048) {
     if (rows == 1)
       verifier_projection<1>(w, x, out, n, m, rows);
     else if (rows <= 4)
-      verifier_projection<4>(w, x, out, n, m, rows);
+      verifier_projection<verifier_width(4)>(w, x, out, n, m, rows);
     else
-      verifier_projection<8>(w, x, out, n, m, rows);
+      verifier_projection<verifier_width(8)>(w, x, out, n, m, rows);
   } else if (rows >= 2 && rows <= 8 && n <= 2048) {
     if (rows <= 4)
-      short_projection<4, false, true>(w, x, out, n, m, rows);
+      short_projection<verifier_width(4), false, true>(w, x, out, n, m, rows);
     else
-      short_projection<8, false, true>(w, x, out, n, m, rows);
+      short_projection<verifier_width(8), false, true>(w, x, out, n, m, rows);
   } else if (rows < 16) {
     if (rows == 1)
       short_projection<1>(w, x, out, n, m, rows);
     else if (rows <= 4)
-      short_projection<4>(w, x, out, n, m, rows);
+      short_projection<verifier_width(4)>(w, x, out, n, m, rows);
     else
-      short_projection<8>(w, x, out, n, m, rows);
+      short_projection<verifier_width(8)>(w, x, out, n, m, rows);
   } else if (rows >= 32 && rows < 128 && n >= 512 && m >= 2048) {
     if constexpr (n <= 2048)
       prompt_panel<128>(w, x, out, n, m, rows);
