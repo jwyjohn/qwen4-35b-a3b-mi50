@@ -147,24 +147,22 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_gdn_propagate(Run run) {
         entry[t * 2 + i][col + u] = cells[i][u];
     __syncthreads();
     float predicted[values] = {}, output[values] = {};
+    // Prediction and readout use the same incoming state columns.
 #pragma unroll 4
     for (int k = 0; k < 64; k++) {
       uint32_t w = reinterpret_cast<const uint32_t *>(f.w[t])[k];
+      uint32_t q = reinterpret_cast<const uint32_t *>(f.query[t])[k];
 #pragma unroll
-      for (int u = 0; u < values; u++)
-        predicted[u] = dot2(w, entry[k][col + u], predicted[u]);
+      for (int u = 0; u < values; u++) {
+        uint32_t column = entry[k][col + u];
+        predicted[u] = dot2(w, column, predicted[u]);
+        output[u] = dot2(q, column, output[u]);
+      }
     }
 #pragma unroll
     for (int u = 0; u < values; u++)
       reinterpret_cast<H *>(&delta[t / 2][col + u])[t % 2] = H(__half2float(f.u[t][first + col + u]) - predicted[u]);
     __syncthreads();
-#pragma unroll 4
-    for (int k = 0; k < 64; k++) {
-      uint32_t q = reinterpret_cast<const uint32_t *>(f.query[t])[k];
-#pragma unroll
-      for (int u = 0; u < values; u++)
-        output[u] = dot2(q, entry[k][col + u], output[u]);
-    }
 #pragma unroll 4
     for (int k = 0; k < (t + 2) / 2; k++) {
       uint32_t qk = reinterpret_cast<const uint32_t *>(f.qk[t])[k];

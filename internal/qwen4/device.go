@@ -770,7 +770,9 @@ func (e *Engine) prefillSpans(arg runArgs) error {
 		if e.chunks.projectedResident >= e.targetGroups && e.canProjectGDN(arg) {
 			return e.prefillProjections(arg)
 		}
-		return e.prefillChunks(arg)
+		if e.Model.Version != 2 {
+			return e.prefillChunks(arg)
+		}
 	}
 	if !e.chunkedGDN && !e.FusedPrefill && e.canProjectGDN(arg) {
 		return e.prefillProjections(arg)

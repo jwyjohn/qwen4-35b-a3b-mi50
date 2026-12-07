@@ -10,6 +10,12 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### 分块 GDN 保留保护层递推
+
+密集 G32 权重包在长块上使用 `-gdn-chunk32` 时，第 0、6、22 层使用逐位置 GDN 递推。第 7 层执行 QSA。提供首个目标 logit 的输入块也使用逐位置递推。其余适合分块的 GDN 层使用 32 位置分块。分块预测和输出共用一次工作组内的状态读取。
+
+在相同的 327,680 个输入上，模型依次报告 amber、cobalt、orchid，并给出分步审计程序。它生成了全部 1,024 个输出。有效 prefill 为 1,882.17 tok/s，用时 174.10 秒。有效 decode 为 92.04 tok/s，用时 11.12 秒。528 轮验证接受 495 / 1,134 个草稿 token。相同输入在默认逐位置路径上需要 178.30 秒完成 prefill，462 轮完成 decode。分块路径目前由命令行选项启用。两阶段分别达到冻结上限的 32.73% 和 21.97%。原始记录位于 `models/qwen4-bench/dense-g32-protected-chunk/`。
+
 ### DFlash2 草稿计算与 Engram 读取重叠
 
 第一个验证位置是已知的锚点。GPU 计算新草稿时，CPU 读取锚点的 Engram 行。目标验证复用该行和锚点嵌入。命中草稿候选缓存时，目标验证仍准备全部输入。此改动保留相同的 GPU 调度数。

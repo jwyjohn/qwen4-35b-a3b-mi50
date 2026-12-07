@@ -44,18 +44,20 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 		Blocks: n / 128, Remainder: 1, Magic: 0x80000001,
 	}
 	// A zero Stagger keeps the original ascending DOT2 accumulation order.
-	span, resume := e.projection.begin, e.projection.resume
-	if e.chunkedGDN {
-		resume = e.chunks.projectedResume
-	}
+	span := e.projection.begin
+	// Use the recurrent state update for protected dense layers and for the
+	// tile that supplies the first target logit.
+	denseG32 := e.Model.Version == 2
+	chunkTile := e.chunkedGDN && (!denseG32 || arg.LogitFrom == arg.Count)
 	for layer := int32(0); layer < 40; layer++ {
 		arg.End = layer + 1
 		enqueue(e.GPU, span, e.targetGroups, &arg)
 		arg.First = layer
-		span = resume
+		span = e.projection.resume
+		w4Layer := denseG32 && !slices.Contains(protectedLayers, int(layer))
 		if layer%4 == 3 {
 			enqueue(e.GPU, e.sparsePrefill, min(n*2, e.groups*32), &arg)
-		} else if e.Model.Version == 2 && !slices.Contains(protectedLayers, int(layer)) {
+		} else if w4Layer {
 			enqueue(e.GPU, e.projection.w4, e.groups*16, &arg)
 		} else {
 			e.q.Submit(&kfd.Dispatch{
@@ -64,7 +66,8 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 				Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem,
 			})
 		}
-		if e.chunkedGDN && layer%4 != 3 {
+		if chunkTile && layer%4 != 3 && (!denseG32 || w4Layer) {
+			span = e.chunks.projectedResume
 			e.enqueueGDNChunk(&arg, e.chunks.projectedFactors)
 		}
 	}
