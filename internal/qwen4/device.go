@@ -28,6 +28,8 @@ type residentKernels struct {
 
 type chunkKernels struct {
 	begin, resume, factors, propagate *kfd.Kernel
+	projectedPack, projectedResume    *kfd.Kernel
+	projectedResident                 uint32
 }
 
 type projectionKernels struct {
@@ -119,6 +121,7 @@ func OpenGPU() (*GPU, error) {
 		for name, out := range map[string]**kfd.Kernel{
 			"qwen4_project_w4": &g.projection.w4, "qwen4_projection_begin": &g.projection.begin, "qwen4_projection_resume": &g.projection.resume,
 			"qwen4_chunk_begin": &g.chunks.begin, "qwen4_chunk_resume": &g.chunks.resume,
+			"qwen4_projected_chunk_pack": &g.chunks.projectedPack, "qwen4_projected_chunk_resume": &g.chunks.projectedResume,
 			"qwen4_gdn_factors": &g.chunks.factors, "qwen4_gdn_propagate": &g.chunks.propagate,
 		} {
 			*out, err = program.KernelWithScratch(name)
@@ -141,6 +144,7 @@ func OpenGPU() (*GPU, error) {
 		scratch = max(scratch, g.projection.gemm.PrivateSize)
 		g.projection.resident = min(residentGroups(g.projection.begin), residentGroups(g.projection.resume))
 		g.chunkResident = min(residentGroups(g.chunks.begin), residentGroups(g.chunks.resume))
+		g.chunks.projectedResident = min(residentGroups(g.chunks.projectedPack), residentGroups(g.chunks.projectedResume))
 		g.targetGroups = min(g.targetGroups, residentGroups(g.gws.forward), residentGroups(g.gws.prefillSpan))
 		g.draftGroups = min(g.draftGroups, residentGroups(g.gws.contextKV), residentGroups(g.gws.propose))
 		scratch = max(scratch, g.gws.forward.PrivateSize, g.gws.prefillSpan.PrivateSize, g.gws.contextKV.PrivateSize, g.gws.propose.PrivateSize)
@@ -722,6 +726,15 @@ func (e *Engine) EnableChunkedGDN() error {
 	return nil
 }
 
+func (e *Engine) enqueueGDNChunk(arg *runArgs) {
+	// A 512-thread block prepares a key head for its two value heads.
+	groups := uint32(arg.Count/32) * 16
+	e.q.Submit(&kfd.Dispatch{Kernel: e.chunks.factors, Grid: [3]uint32{groups * 512, 1, 1},
+		Block: [3]uint16{512, 1, 1}, Args: unsafe.Pointer(arg), ArgSize: unsafe.Sizeof(*arg),
+		Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem})
+	enqueue(e.GPU, e.chunks.propagate, 32*4, arg)
+}
+
 func (e *Engine) prefillChunks(arg runArgs) error {
 	span := e.chunks.begin
 	for layer := int32(0); layer < 40; layer++ {
@@ -732,12 +745,7 @@ func (e *Engine) prefillChunks(arg runArgs) error {
 		if layer%4 == 3 {
 			enqueue(e.GPU, e.sparsePrefill, min(uint32(arg.Count)*2, e.groups*32), &arg)
 		} else {
-			// A 512-thread block prepares a key head for its two value heads.
-			groups := uint32(arg.Count/32) * 16
-			e.q.Submit(&kfd.Dispatch{Kernel: e.chunks.factors, Grid: [3]uint32{groups * 512, 1, 1},
-				Block: [3]uint16{512, 1, 1}, Args: unsafe.Pointer(&arg), ArgSize: unsafe.Sizeof(arg),
-				Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem})
-			enqueue(e.GPU, e.chunks.propagate, 32*4, &arg)
+			e.enqueueGDNChunk(&arg)
 		}
 	}
 	return dispatch(e.GPU, span, e.targetGroups, &arg)
@@ -748,6 +756,9 @@ func (e *Engine) prefillChunks(arg runArgs) error {
 func (e *Engine) prefillSpans(arg runArgs) error {
 	if e.chunkedGDN && arg.Count >= 1024 && arg.Count%32 == 0 &&
 		uint64(arg.Count)*e.gdnInputBytes <= 256*uint64(arg.Stride)*4 {
+		if e.chunks.projectedResident >= e.targetGroups && e.canProjectGDN(arg) {
+			return e.prefillProjections(arg)
+		}
 		return e.prefillChunks(arg)
 	}
 	if !e.chunkedGDN && !e.FusedPrefill && e.canProjectGDN(arg) {

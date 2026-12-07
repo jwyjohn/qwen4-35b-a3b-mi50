@@ -44,12 +44,15 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 		Blocks: n / 128, Remainder: 1, Magic: 0x80000001,
 	}
 	// A zero Stagger keeps the original ascending DOT2 accumulation order.
-	span := e.projection.begin
+	span, resume := e.projection.begin, e.projection.resume
+	if e.chunkedGDN {
+		resume = e.chunks.projectedResume
+	}
 	for layer := int32(0); layer < 40; layer++ {
 		arg.End = layer + 1
 		enqueue(e.GPU, span, e.targetGroups, &arg)
 		arg.First = layer
-		span = e.projection.resume
+		span = resume
 		if layer%4 == 3 {
 			enqueue(e.GPU, e.sparsePrefill, min(n*2, e.groups*32), &arg)
 		} else if e.Model.Version == 2 && !slices.Contains(protectedLayers, int(layer)) {
@@ -60,6 +63,10 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 				Block: [3]uint16{256, 1, 1}, Args: unsafe.Pointer(&gemm), ArgSize: unsafe.Sizeof(gemm),
 				Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem,
 			})
+		}
+		if e.chunkedGDN && layer%4 != 3 {
+			enqueue(e.GPU, e.chunks.projectedPack, e.targetGroups, &arg)
+			e.enqueueGDNChunk(&arg)
 		}
 	}
 	return dispatch(e.GPU, span, e.targetGroups, &arg)

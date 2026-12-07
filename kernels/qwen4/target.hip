@@ -52,7 +52,7 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false) {
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
     if (ProjectGDN && resume && i == run.first && i % 4 != 3) {
-      gdn<false, false, true>(layer, run, i, epoch);
+      gdn<false, ChunkGDN, true>(layer, run, i, epoch);
     } else if (ChunkGDN && resume && i == run.first && i % 4 != 3) {
       if (dense_w4(layer.w[GQKV]) && run.count >= 256)
         gdn<false, true, true>(layer, run, i, epoch);
@@ -149,6 +149,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_begin(Run 
 }
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_resume(Run run) {
   forward_layers<true, false, true>(run, true);
+}
+// The projected rows feed the same convolution and WY factors as the resident chunk path.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projected_chunk_pack(Run run) {
+  uint32_t epoch = initial_epoch(run.barrier);
+  gdn<true, false, true>(run.target->layers[run.first], run, run.first, epoch);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projected_chunk_resume(Run run) {
+  forward_layers<true, true, true>(run, true);
 }
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_chunk_begin(Run run) {
   forward_layers<true, true>(run);
