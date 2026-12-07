@@ -8,19 +8,69 @@ __device__ const uint8_t *dense_bytes(const H *w) {
   return reinterpret_cast<const uint8_t *>(uintptr_t(w) & ~(uintptr_t(1) << 63));
 }
 
-// All projections of the same activation share one symmetric A8 row.
-__device__ __noinline__ void prepare_dense(Row *r, const uint32_t *packed, int k, int n, uint32_t *flags,
+__device__ float block_maximum(float x) {
+  auto maxima = reinterpret_cast<float *>(workgroup_scratch());
+  x = maxval(x);
+  if (!lane())
+    maxima[threadIdx.x / 64] = x;
+  __syncthreads();
+  return fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+}
+// Preserve the signed INT8 representation in each packed byte.
+__device__ uint8_t quantized_byte(float x, float inv) {
+  return uint8_t(int8_t(rintf(fminf(127.f, fmaxf(-127.f, x * inv)))));
+}
+// A workgroup quantizes one row. Each lane retains its inputs through the max reduction.
+template <int K>
+__device__ __noinline__ void prepare_dense(Row *r, const uint32_t *packed, int n, uint32_t *flags,
                                            uint32_t &epoch) {
-  for (int t = wave(); t < n; t += waves()) {
-    auto x = reinterpret_cast<const H *>(row(packed, t));
+  if constexpr (K <= 512) {
+    if (n >= 16) {
+      for (int t = wave(); t < n; t += waves()) {
+        const H *x = reinterpret_cast<const H *>(row(packed, t));
+        float peak = 0;
+        for (int j = lane(); j < K; j += 64)
+          peak = fmaxf(peak, fabsf(__half2float(x[j])));
+        float scale = maxval(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+        if (!lane())
+          r[t].denseScale = scale;
+        for (int j = lane(); j < K; j += 64)
+          r[t].denseInput[j] = int8_t(quantized_byte(__half2float(x[j]), inv));
+      }
+      sync(flags, epoch);
+      return;
+    }
+  }
+  constexpr int Chunks = (K + 1023) / 1024;
+  for (int t = blockIdx.x; t < n; t += gridDim.x) {
+    auto src = reinterpret_cast<const uint2 *>(row(packed, t));
+    float4 values[Chunks];
     float peak = 0;
-    for (int j = lane(); j < k; j += 64)
-      peak = fmaxf(peak, fabsf(__half2float(x[j])));
-    float scale = maxval(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
-    if (!lane())
+#pragma unroll
+    for (int j = 0; j < Chunks; j++) {
+      int i = j * 256 + threadIdx.x;
+      if (i < K / 4) {
+        uint2 p = src[i];
+        float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&p.x));
+        float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&p.y));
+        values[j] = make_float4(a.x, a.y, b.x, b.y);
+        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+      }
+    }
+    float scale = block_maximum(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
+    if (!threadIdx.x)
       r[t].denseScale = scale;
-    for (int j = lane(); j < k; j += 64)
-      r[t].denseInput[j] = int8_t(rintf(fminf(127.f, fmaxf(-127.f, __half2float(x[j]) * inv))));
+#pragma unroll
+    for (int j = 0; j < Chunks; j++) {
+      int i = j * 256 + threadIdx.x;
+      if (i < K / 4) {
+        float4 v = values[j];
+        reinterpret_cast<uint32_t *>(r[t].denseInput)[i] =
+            quantized_byte(v.x, inv) | (uint32_t(quantized_byte(v.y, inv)) << 8) |
+            (uint32_t(quantized_byte(v.z, inv)) << 16) | (uint32_t(quantized_byte(v.w, inv)) << 24);
+      }
+    }
+    __syncthreads();
   }
   sync(flags, epoch);
 }
@@ -32,25 +82,29 @@ __device__ __noinline__ void dense_narrow(const uint8_t *base, Row *r, float *ou
     float acc = 0;
     for (int g = lane(); g < k / 32; g += 64) {
       const uint8_t *w = base + size_t(c * (k / 32) + g) * 18;
+      auto codes = reinterpret_cast<const uint16_t *>(w + 2);
+      auto input = reinterpret_cast<const uint32_t *>(r[t].denseInput + g * 32);
       int dot = 0;
-      for (int j = 0; j < 16; j++) {
-        unsigned b = w[2 + j];
-        int lo = int(b & 15) - int((b & 8) << 1), hi = int(b >> 4) - int((b & 128) >> 3);
-        dot += lo * r[t].denseInput[g * 32 + 2 * j] + hi * r[t].denseInput[g * 32 + 2 * j + 1];
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        uint32_t v = codes[j];
+        // Place four signed nibbles in the high halves of four signed bytes.
+        uint32_t bytes =
+            ((v << 4) & 0xf0u) | ((v << 8) & 0xf000u) | ((v << 12) & 0xf00000u) | ((v << 16) & 0xf0000000u);
+        dot = __builtin_amdgcn_sdot4(input[j], bytes, dot, false);
       }
       acc = fmaf(float(dot), __half2float(*reinterpret_cast<const H *>(w)), acc);
     }
     acc = sum(acc);
     if (!lane())
-      row(out, t)[c] = fp16(acc * r[t].denseScale);
+      row(out, t)[c] = fp16(acc * (r[t].denseScale / 16.f));
   }
 }
 
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
 template <int Width, int Columns>
-__device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n,
-                                         int stride) {
+__device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride) {
   constexpr int Parts = 256 / Columns;
   const int groups = k / 32, tiles = m / Columns;
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
@@ -91,9 +145,8 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
     for (int i = lid; i < Width * Columns; i += 256) {
       int t = i / Columns, col = i % Columns;
       if (t0 + t < n) {
-        float value =
-            ((partial[0][t][col] + partial[1][t][col]) + (partial[2][t][col] + partial[3][t][col])) *
-            (r[t0 + t].denseScale / 16.f);
+        float value = ((partial[0][t][col] + partial[1][t][col]) + (partial[2][t][col] + partial[3][t][col])) *
+                      (r[t0 + t].denseScale / 16.f);
         int output = job % tiles * Columns + col;
         if (stride)
           out[(t0 + t) * stride + output] = value;
@@ -144,8 +197,7 @@ __device__ void dense_project(const H *w, Row *r, float *out, int k, int m, int 
       dense_long<128>(weights, r, out, k, m, n);
     else
       dense_long<64>(weights, r, out, k, m, n);
-  }
-  else if (n == 1)
+  } else if (n == 1)
     dense_verify<1>(weights, r, out, k, m, n, stride);
   else if (n <= 4)
     dense_verify<verifier_width(4)>(weights, r, out, k, m, n, stride);

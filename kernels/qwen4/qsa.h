@@ -95,7 +95,7 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   auto f = run.barrier;
   QCache cache = run.cache->q[layer / 4];
   if (dense_w4(l.w[AQ]))
-    prepare_dense(r, r->panelInput, D, n, f, epoch);
+    prepare_dense<D>(r, r->panelInput, n, f, epoch);
   target_projection<D, 8192>(l.w[AQ], r, r->panelInput, r->a, n);
   if (n >= 256 && !dense_w4(l.w[AK])) {
     large_panel<0, 4, 4, 1, PanelUse::QsaKVIndex>(l.w[AK], r->panelInput, r->b, D, 1664, n, r, &l);
@@ -249,7 +249,7 @@ __device__ void qsa_output(const Layer &l, Run &run, int layer, uint32_t &epoch)
   mark_stage(run, layer, 3);
   pack_input(r->y, r->panelInput, 4096, n, f, epoch);
   if (dense_w4(l.w[AO]))
-    prepare_dense(r, r->panelInput, 4096, n, f, epoch);
+    prepare_dense<4096>(r, r->panelInput, n, f, epoch);
   target_projection<4096, D>(l.w[AO], r, r->panelInput, r->result, n);
   sync(f, epoch);
 }

@@ -119,7 +119,7 @@ __device__ void head_dispatch(const H *w, Row *r, int n, float *logits, int *win
 }
 __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f, uint32_t &e) {
   if (dense_w4(w)) {
-    prepare_dense(r, r->panelInput, D, n, f, e);
+    prepare_dense<D>(r, r->panelInput, n, f, e);
     dense_project(w, r, logits, D, Vocab, n, Vocab);
     if (winners) {
       sync(f, e);

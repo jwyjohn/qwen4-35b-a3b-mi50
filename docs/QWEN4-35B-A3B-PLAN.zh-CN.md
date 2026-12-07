@@ -10,6 +10,18 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### 稠密 W4A8 G32 激活量化
+
+| 固定请求 | 新输入 / 输出 token | 有效 prefill tok/s | 有效 decode tok/s | DFlash2 接受 / 提议 | 验证轮数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MATH-500 | 76 / 103 | 653.27 | 126.81 | 77 / 134 | 27 |
+| GPQA-Diamond | 303 / 256 | 1,224.71 | 107.78 | 168 / 341 | 87 |
+| 长上下文 | 327,680 / 1,024 | 1,772.37 | 89.21 | 611 / 1,195 | 411 |
+
+长请求 prefill 用时 184.88 秒，decode 用时 11.47 秒。相对冻结上限，两项达到 **30.8% / 21.3%**。GPU 峰值为 30,721.27 MiB。两条短请求各通过前 12 个串行输出 token 对照。长请求返回 amber、cobalt、orchid。三条请求的前缀复用均为零。原始记录位于 `models/qwen4-bench/dense-g32-quant/`。
+
+长请求的 GDN 用时从 55.55 降到 54.09 秒。GDN 输入投影用 26.92 秒。Decode 的残差混合从 3.77 降到 2.34 秒。四行、每行 8,192 个值的激活量化在独立算子中从 70.66 降至 7.07 微秒。每个工作组处理一行。它在寄存器内保留输入，计算本行的最大值，再写入 INT8。实测尺度与全部 INT8 字节均相同。路由专家和共享专家复用同一次输入量化。小矩阵用有符号整数点积处理每组的 32 个权重。
+
 ### 稠密 W4A8 G32 分块投影
 
 | 固定请求 | 新输入 / 输出 token | 有效 prefill tok/s | 有效 decode tok/s | DFlash2 接受 / 提议 | 验证轮数 |
