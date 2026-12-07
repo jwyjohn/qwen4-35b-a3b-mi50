@@ -308,8 +308,15 @@ struct ProjectedOperands {
 // QKV and Z share the A8 input. Store their rounded results in convolution order.
 __device__ __noinline__ void project_w4_input(const Layer &layer, Run &run) {
   constexpr int rows = 64, columns = 128, panels = (8192 + 4096) / columns;
-  for (int job = blockIdx.x; job < ((run.count + rows - 1) / rows) * panels; job += gridDim.x) {
-    int t = job / panels * rows, col = job % panels * columns;
+  // Four nearby row tiles share a weight panel in L2.
+  constexpr int group = 4;
+  int rowTiles = (run.count + rows - 1) / rows;
+  for (int job = blockIdx.x; job < rowTiles * panels; job += gridDim.x) {
+    int first = job / (group * panels) * group;
+    int local = job % (group * panels);
+    int active = min(group, rowTiles - first);
+    int t = (first + local % active) * rows;
+    int col = (local / active) * columns;
     int offset = col < 8192 ? col : col - 8192;
     auto w = dense_bytes(layer.w[col < 8192 ? GQKV : GZ]) + size_t(offset / 64) * (D / 32) * 1152;
     w4_tile<rows, columns, false, true>(w, D, ProjectedOperands{run.r + t, col}, min(rows, run.count - t));

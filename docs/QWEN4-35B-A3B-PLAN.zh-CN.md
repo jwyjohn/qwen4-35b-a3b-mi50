@@ -10,6 +10,14 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### GDN 输入分块和短验证残差更新
+
+长输入的 GDN 投影每次调度四个相邻的行块。四个行块可在 L2 中复用同一权重面板。在 7,168 行的 QKV 和 Z 投影上，按旧、新、新、旧的顺序，两种调度的中位用时分别为 13.46、13.00、13.17、13.55 ms。88,080,384 个 FP16 输出逐项相同。另用 321 行覆盖末组和末块都未填满的情况。使用真实长请求的前 14,464 个输入，依次测得 6.855、6.610、6.624、6.645 秒。词表分数、递推状态和 KV 缓存摘要一致。
+
+两行和三行的目标验证在一个工作组内更新残差，按 FP16 舍入，再计算 RMS 归一化。每轮验证仍用一个 megakernel。对同一 GPQA 前缀，完整目标验证的中位用时分别从 11.51 降至 11.41 ms、从 13.72 降至 13.57 ms。一至八行的全部词表分数和贪心 ID 通过串行核对。
+
+同型号 GPU 上，Strata 的 Qwen4 DFlash2 从目标配置层号加一处读取注意力输入。本项目也在第 20、24、28、32、36 层读取混合后的输入。Strata 对单卡 7,919 个冷输入报告 1,528.3 tok/s。该测试使用另一种权重格式，并把 Engram 表放在主机共享内存中。[Strata 的层号映射](https://github.com/webzone/strata-gfx906/blob/f2f4be2e9a007924430222a8b1b00686888e5f41/engine/include/strata/core/tap_plan.hpp) · [同型号 GPU 的测量条件](https://github.com/webzone/strata-gfx906/blob/f2f4be2e9a007924430222a8b1b00686888e5f41/docs/GFX906.md)
+
 ### 首层 FP16 投影的有效行数
 
 首层的 FP16 残差投影可以对 128 的倍数行直接使用长块归约。对一个仅有 18 个不同 token 的 7,168 行输入块，处理 128 个代表位置。原实现补齐到 1,024 个位置。在固定长请求的前 14,464 个 token 上，按旧、新、新、旧顺序，prefill 耗时为 6.857、6.633、6.636、6.646 秒。全部词表分数、递推状态和 KV 缓存摘要一致。

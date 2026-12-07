@@ -5,7 +5,15 @@
 namespace q4 {
 // Four waves normalize one residual stream. Keep each input in registers
 // until its RMS is available. The short verifier has at most 60 streams.
-__device__ void norm_control(Row *rows, const H *weights, int count) {
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+#define Q4_SHORT_NORM __noinline__
+#define Q4_SHORT_HC __forceinline__
+#else
+#define Q4_SHORT_NORM
+#define Q4_SHORT_HC
+#endif
+template <bool Update = false>
+__device__ Q4_SHORT_NORM void norm_control(Row *rows, const H *weights, int count) {
   int lid = threadIdx.x;
   auto partial = reinterpret_cast<float *>(workgroup_scratch());
   for (int job = blockIdx.x; job < count * 4; job += gridDim.x) {
@@ -21,6 +29,16 @@ __device__ void norm_control(Row *rows, const H *weights, int count) {
       auto lo = __half22float2(*reinterpret_cast<const __half2 *>(&packed.x));
       auto hi = __half22float2(*reinterpret_cast<const __half2 *>(&packed.y));
       float4 v = make_float4(lo.x, lo.y, hi.x, hi.y);
+      if constexpr (Update) {
+        int at = k * 256 + lid;
+        float4 u = reinterpret_cast<const float4 *>(r.result)[at];
+        float factor = r.inject[job % 4];
+        v.x = fp16(v.x + factor * u.x);
+        v.y = fp16(v.y + factor * u.y);
+        v.z = fp16(v.z + factor * u.z);
+        v.w = fp16(v.w + factor * u.w);
+        reinterpret_cast<uint2 *>(r.res + base)[at] = make_uint2(halfPair(v.x, v.y), halfPair(v.z, v.w));
+      }
       input[k] = v;
       norm2 = fmaf(v.x, v.x, norm2);
       norm2 = fmaf(v.y, v.y, norm2);
@@ -172,9 +190,14 @@ __device__ __noinline__ void inject_norm(Row *r, int n, const H *weight) {
   }
 }
 template <bool FuseUpdate = false>
-__device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e,
+__device__ Q4_SHORT_HC void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e,
                    bool updateResidual = false, bool compactFirst = false) {
   verifier_rows(n);
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+  if (updateResidual && n <= 8)
+    norm_control<true>(r, l.w[base], n);
+  else
+#endif
   if (FuseUpdate && updateResidual)
     inject_norm(r, n, l.w[base]);
   else if (n < 16)

@@ -69,7 +69,11 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
     }
     sync(run.barrier, epoch);
   }
+#if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
+  const bool fuseUpdate = Span ? run.count >= 512 : run.count <= 8;
+#else
   const bool fuseUpdate = Span && run.count >= 512;
+#endif
   bool updateOnEntry = false;
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
