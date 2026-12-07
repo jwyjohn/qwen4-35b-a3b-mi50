@@ -917,7 +917,7 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
         dense_short<2, 64, false, DenseOutput::Projection, 8>(dense_bytes(l.w[GQKV]), r, r->a, D, 8192, n, 0);
         dense_short<2, 32, false, DenseOutput::Projection, 24, 2>(dense_bytes(l.w[GZ]), r, r->b, D, 4096, n, 0);
       } else
-#elif QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
+#elif QWEN4_VERIFY_ROWS >= 3
       if (dense_w4(l.w[GQKV]))
         gdn_verify_input<QWEN4_VERIFY_ROWS>(l, r);
       else
@@ -1029,7 +1029,13 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
     if (dense_w4(l.w[GOUT]))
       prepare_dense<4096>(r, r->panelInput, n, f, e);
   }
-  target_projection<4096, D>(l.w[GOUT], r, r->panelInput, r->result, n);
+#if QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
+  if (dense_w4(l.w[GOUT]))
+    dense_short<QWEN4_VERIFY_ROWS, 16, false, DenseOutput::Projection, 0, 1, 4096>(
+        dense_bytes(l.w[GOUT]), r, r->result, 4096, D, n, 0);
+  else
+#endif
+    target_projection<4096, D>(l.w[GOUT], r, r->panelInput, r->result, n);
   sync(f, e);
 }
 } // namespace q4

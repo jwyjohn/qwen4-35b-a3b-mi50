@@ -148,11 +148,21 @@ __device__ __forceinline__ float scaled_half(float value, float scale) {
   asm("v_fma_mixlo_f16 %0,%1,%2,0" : "=v"(result) : "v"(value), "v"(scale));
   return __half2float(__ushort_as_half(uint16_t(result)));
 }
+// A workgroup shares two A8 vectors per G32 group and verifier position.
+template <int Width, int K>
+__device__ __forceinline__ void stage_dense_rows(uint4 *groups, const Row *rows, int count) {
+  for (int i = threadIdx.x; i < Width * (K / 16); i += 256) {
+    int t = i / (K / 16), vector = i % (K / 16);
+    int slot = ((vector / 2) * Width + t) * 2 + vector % 2;
+    groups[slot] = reinterpret_cast<const uint4 *>(rows[min(t, count - 1)].denseInput)[vector];
+  }
+  __syncthreads();
+}
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
 enum class DenseOutput { Projection, Winner, ControlActivation };
 template <int Width, int Columns, bool Listed = false, DenseOutput Output = DenseOutput::Projection, int GroupOffset = 0,
-          int LocalParts = Columns == 64 ? 2 : 1>
+          int LocalParts = Columns == 64 ? 2 : 1, int StagedK = (LocalParts == 2 || (Output == DenseOutput::Winner && Width != 2)) ? D : 0>
 __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
                                         const int *selected = nullptr) {
   // A verifier block has up to eight rows. One lane tracks one vocabulary column per row.
@@ -166,18 +176,10 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
   auto partial = reinterpret_cast<float(*)[Width][Columns]>(workgroup_scratch());
   constexpr int waveParts = 64 / Columns;
-  constexpr bool stageInputs = LocalParts == 2 || (Greedy && Width != 2);
   auto inputGroups = reinterpret_cast<uint4 *>(workgroup_scratch() + 4 * Width * Columns);
-  if constexpr (stageInputs) {
-    // Every vocabulary panel uses the same activations. Store both vectors
-    // of a G32 group together for each position in the verification block.
-    static_assert(4 * Width * Columns * sizeof(float) + Width * D <= 32768);
-    for (int i = lid; i < Width * (D / 16); i += 256) {
-      int t = i / (D / 16), vector = i % (D / 16);
-      int slot = ((vector / 2) * Width + t) * 2 + vector % 2;
-      inputGroups[slot] = reinterpret_cast<const uint4 *>(r[min(t, n - 1)].denseInput)[vector];
-    }
-    __syncthreads();
+  if constexpr (StagedK != 0) {
+    static_assert(4 * Width * Columns * sizeof(float) + Width * StagedK <= 32768);
+    stage_dense_rows<Width, StagedK>(inputGroups, r, n);
   }
   int first = blockIdx.x;
   if constexpr (GroupOffset != 0)
@@ -203,7 +205,7 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
 #pragma unroll
         for (int t = 0; t < Width; t++) {
           const uint4 *x;
-          if constexpr (stageInputs)
+          if constexpr (StagedK != 0)
             x = inputGroups + (g * Width + t) * 2;
           else
             x = reinterpret_cast<const uint4 *>(r[min(t0 + t, n - 1)].denseInput + 32 * g);
@@ -282,7 +284,7 @@ __device__ void dense_verify(const uint8_t *w, Row *r, float *out, int k, int m,
 // A wave computes a tile of the QKV or Z projection. Keep the same K
 // partitions and four-way reduction as the workgroup verifier.
 template <int Width, int Columns>
-__device__ __forceinline__ void gdn_wave_columns(const H *weight, Row *rows, float *out, int panel) {
+__device__ __forceinline__ void gdn_wave_columns(const H *weight, const uint4 *groupsInput, Row *rows, float *out, int panel) {
   constexpr int groups = D / 32, parts = 64 / Columns;
   int col = panel * Columns + lane() % Columns;
   auto base = dense_bytes(weight) + size_t(col / 64) * groups * 1152;
@@ -295,7 +297,7 @@ __device__ __forceinline__ void gdn_wave_columns(const H *weight, Row *rows, flo
     float scale = __half2float(reinterpret_cast<const H *>(p)[col % 64]);
 #pragma unroll
     for (int t = 0; t < Width; t++) {
-      const auto *input = reinterpret_cast<const uint4 *>(rows[t].denseInput + 32 * g);
+      const uint4 *input = groupsInput + (g * Width + t) * 2;
       uint4 lo = input[0], hi = input[1];
       uint32_t activations[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
       int dot = 0;
@@ -323,15 +325,20 @@ __device__ __forceinline__ void gdn_wave_columns(const H *weight, Row *rows, flo
 }
 template <int Width> __device__ __noinline__ void gdn_verify_input(const Layer &layer, Row *rows) {
   constexpr int qkvPanels = 8192 / 8, zPanels = 4096 / 4;
+  // All QKV and Z panels use the same A8 rows. Keep the two vectors of
+  // each G32 group together for every verifier position.
+  static_assert(Width * D <= 32768);
+  auto groupsInput = reinterpret_cast<uint4 *>(workgroup_scratch());
+  stage_dense_rows<Width, D>(groupsInput, rows, Width);
   int first = wave();
   if constexpr (Width == 3)
     if (gridDim.x == 120)
       first = (first + 128) % 480;
   for (int job = first; job < qkvPanels + zPanels; job += waves()) {
     if (job < qkvPanels)
-      gdn_wave_columns<Width, 8>(layer.w[GQKV], rows, rows->a, job);
+      gdn_wave_columns<Width, 8>(layer.w[GQKV], groupsInput, rows, rows->a, job);
     else
-      gdn_wave_columns<Width, 4>(layer.w[GZ], rows, rows->b, job - qkvPanels);
+      gdn_wave_columns<Width, 4>(layer.w[GZ], groupsInput, rows, rows->b, job - qkvPanels);
   }
 }
 struct DenseOperands {
