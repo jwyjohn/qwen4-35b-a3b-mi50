@@ -312,13 +312,13 @@ __device__ void quantize_verifier_input(Row *r, int n) {
     }
     float scale = block_maximum(peak) / 127.f, inv = scale ? 1.f / scale : 0.f;
     if (!lid)
-      r[t].xScale = scale;
+      r[t].denseScale = scale;
 #pragma unroll
     for (int i = 0; i < 2; i++) {
       auto v = x[i];
       uint32_t q = quantized_byte(v.x, inv) | (uint32_t(quantized_byte(v.y, inv)) << 8) |
                    (uint32_t(quantized_byte(v.z, inv)) << 16) | (uint32_t(quantized_byte(v.w, inv)) << 24);
-      reinterpret_cast<uint32_t *>(r[t].qx)[lid + 256 * i] = q;
+      reinterpret_cast<uint32_t *>(r[t].denseInput)[lid + 256 * i] = q;
     }
     __syncthreads();
   }
@@ -428,19 +428,13 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     target_projection<D, 512>(l.w[SG], r, r->panelInput, r->sg, n);
     target_projection<D, 512>(l.w[SU], r, r->panelInput, r->su, n);
   }
-  if (dense_w4(l.w[SG])) {
-    for (int i = tid(); i < n * (D / 16); i += nt()) {
-      Row &v = r[i / (D / 16)];
-      int index = i % (D / 16);
-      reinterpret_cast<uint4 *>(v.qx)[index] = reinterpret_cast<const uint4 *>(v.denseInput)[index];
-      if (!index)
-        v.xScale = v.denseScale;
-    }
-  } else if (!high && n <= 8)
-    quantize_verifier_input(r, n);
-  else if (!high)
-    for (int t = wave(); t < n; t += waves())
-      quant(r[t].x, r[t].qx, &r[t].xScale, D);
+  if (!high && !dense_w4(l.w[SG])) {
+    if (n <= 8)
+      quantize_verifier_input(r, n);
+    else
+      for (int t = wave(); t < n; t += waves())
+        quant(r[t].x, r[t].denseInput, &r[t].denseScale, D);
+  }
   sync(f, e);
   if (n <= 8) {
     if (blockIdx.x == 0) {
@@ -497,9 +491,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   if (run.routes)
     for (int i = tid(); i < n * 8; i += nt())
       run.routes[layer * n * 8 + i] = uint8_t(r[i / 8].ids[i % 8]);
-  if (dense_w4(l.w[SD]))
-    prepare_dense<512>(r, sharedInput, n, f, e);
-  target_projection<512, D>(l.w[SD], r, sharedInput, r->so, n);
+  if (!dense_w4(l.w[SD]))
+    target_projection<512, D>(l.w[SD], r, sharedInput, r->so, n);
   bool wide = n >= 192;
   // These prompts route only a few token/slot pairs to most experts.
   bool smallGroups = !high && n >= 32 && n < 512;
@@ -546,6 +539,12 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
   sync(f, e);
   if (run.ticks && !tid())
     run.ticks[440 + layer * 4 + 1] = __builtin_amdgcn_s_memrealtime();
+  // The routed gate/up projection has consumed the original A8 input.
+  // The shared down projection can now use the same storage.
+  if (dense_w4(l.w[SD])) {
+    prepare_dense<512>(r, sharedInput, n, f, e);
+    target_projection<512, D>(l.w[SD], r, sharedInput, r->so, n);
+  }
   if (!high) {
     if (n <= 8)
       quantize_expert_activation(r, n);

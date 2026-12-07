@@ -75,8 +75,8 @@ struct alignas(16) Row {
       };
     };
   };
-  float xScale, midScale[8];
-  alignas(16) int8_t qx[D], qm[8 * 512];
+  float midScale[8];
+  alignas(16) int8_t qm[8 * 512];
   alignas(16) uint32_t aux[5 * D / 2];
   alignas(16) uint32_t panelInput[6144 / 2];
   // Dynamic A8 codes are shared by all dense projections of one activation.

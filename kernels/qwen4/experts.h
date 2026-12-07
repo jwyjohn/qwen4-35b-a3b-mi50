@@ -196,7 +196,7 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
     if constexpr (Cached)
       src[v] = reinterpret_cast<const int8_t *>(workgroup_scratch()) + (Down ? p * K : (p / 8) * K);
     else
-      src[v] = Down ? r[p / 8].qm + (p % 8) * 512 : r[p / 8].qx;
+      src[v] = Down ? r[p / 8].qm + (p % 8) * 512 : r[p / 8].denseInput;
   }
 
   // Schedule four independent G32 loads on the longer gate/up projection.
@@ -256,7 +256,7 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
     if (v < used) {
       int p = pairs[v], slot = p % 8;
       Row &a = r[p / 8];
-      float scale = Down ? a.midScale[slot] : a.xScale;
+      float scale = Down ? a.midScale[slot] : a.denseScale;
       float *dst = Down ? a.expert + slot * N : a.gu + slot * N;
       dst[col] = fp16(accum[v] * (scale / 16.f));
     }
@@ -286,7 +286,7 @@ __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan)
       if constexpr (High)
         src = Down ? reinterpret_cast<const uint4 *>(v.gu) : reinterpret_cast<const uint4 *>(v.panelInput);
       else
-        src = reinterpret_cast<const uint4 *>(Down ? v.qm : v.qx);
+        src = reinterpret_cast<const uint4 *>(Down ? v.qm : v.denseInput);
       dst[i] = src[i % vectors];
     }
     __syncthreads();

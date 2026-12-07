@@ -9,7 +9,7 @@ template <bool Down, int Width> struct ExpertOperands {
 
   __device__ const int8_t *input(int i) const {
     int p = group.pairs[i];
-    return Down ? rows[p / 8].qm + (p % 8) * 512 : rows[p / 8].qx;
+    return Down ? rows[p / 8].qm + (p % 8) * 512 : rows[p / 8].denseInput;
   }
   __device__ float *output(int i) const {
     int p = group.pairs[i];
@@ -17,7 +17,7 @@ template <bool Down, int Width> struct ExpertOperands {
   }
   __device__ float scale(int i) const {
     int p = group.pairs[i];
-    return Down ? rows[p / 8].midScale[p % 8] : rows[p / 8].xScale;
+    return Down ? rows[p / 8].midScale[p % 8] : rows[p / 8].denseScale;
   }
 };
 
