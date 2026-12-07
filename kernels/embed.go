@@ -25,6 +25,15 @@ var Qwen4Verify4 []byte
 //go:embed qwen4/verify8.co
 var Qwen4Verify8 []byte
 
+//go:embed qwen4/verify2_gws.co
+var Qwen4Verify2GWS []byte
+
+//go:embed qwen4/verify4_gws.co
+var Qwen4Verify4GWS []byte
+
+//go:embed qwen4/verify8_gws.co
+var Qwen4Verify8GWS []byte
+
 //go:embed qwen4/layer.def
 var Qwen4LayerFields string
 

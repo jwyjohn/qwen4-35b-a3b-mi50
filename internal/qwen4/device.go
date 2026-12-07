@@ -29,7 +29,9 @@ type GPU struct {
 	forward, blit, geometry           *kfd.Kernel
 	contextKV, propose                *kfd.Kernel
 	prefillSpan, sparsePrefill        *kfd.Kernel
-	verify                            [9]*kfd.Kernel
+	verify, verifyGWS                 [9]*kfd.Kernel
+	initGWS                           *kfd.Kernel
+	hardwareVerifier                  bool
 	shape                             [6]uint64
 	groups, targetGroups, draftGroups uint32
 }
@@ -44,7 +46,7 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_prefill_span": &g.prefillSpan, "qwen4_sparse_prefill": &g.sparsePrefill, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
+	for name, out := range map[string]**kfd.Kernel{"qwen4_gws_init": &g.initGWS, "qwen4_forward": &g.forward, "qwen4_prefill_span": &g.prefillSpan, "qwen4_sparse_prefill": &g.sparsePrefill, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
 		*out, err = p.KernelWithScratch(name)
 		if err != nil {
 			return nil, err
@@ -73,7 +75,12 @@ func OpenGPU() (*GPU, error) {
 	for _, variant := range []struct {
 		width int
 		code  []byte
-	}{{2, kernels.Qwen4Verify2}, {4, kernels.Qwen4Verify4}, {8, kernels.Qwen4Verify8}} {
+		gws   bool
+	}{{2, kernels.Qwen4Verify2, false}, {4, kernels.Qwen4Verify4, false}, {8, kernels.Qwen4Verify8, false},
+		{2, kernels.Qwen4Verify2GWS, true}, {4, kernels.Qwen4Verify4GWS, true}, {8, kernels.Qwen4Verify8GWS, true}} {
+		if variant.gws && d.Props["num_gws"] == 0 {
+			continue
+		}
 		width, code := variant.width, variant.code
 		program, err := d.LoadCodeObject(code)
 		if err != nil {
@@ -83,7 +90,11 @@ func OpenGPU() (*GPU, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load %d-row entry: %w", width, err)
 		}
-		g.verify[width] = kernel
+		if variant.gws {
+			g.verifyGWS[width] = kernel
+		} else {
+			g.verify[width] = kernel
+		}
 		// Every target entry uses the same barrier page and resident grid.
 		g.targetGroups = min(g.targetGroups, residentGroups(kernel))
 		scratch = max(scratch, kernel.PrivateSize)
@@ -108,6 +119,13 @@ func OpenGPU() (*GPU, error) {
 	}
 	return g, nil
 }
+func (g *GPU) VerifierBarrier() string {
+	if g.hardwareVerifier {
+		return "GWS"
+	}
+	return "software"
+}
+
 func (g *GPU) Close() error        { return g.q.Destroy() }
 func (g *GPU) Geometry() [6]uint64 { return g.shape }
 func dispatch[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) error {
@@ -450,6 +468,16 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	}
 	if err = e.initDraft(); err != nil {
 		return nil, err
+	}
+	if g.verifyGWS[2] != nil {
+		if first, allocErr := g.q.AllocateGWS(); allocErr == nil && first == 0 {
+			limit := g.targetGroups - 1
+			if err = dispatch(g, g.initGWS, 1, &limit); err != nil {
+				return nil, fmt.Errorf("initialize verifier barrier: %w", err)
+			}
+			g.verify = g.verifyGWS
+			g.hardwareVerifier = true
+		}
 	}
 	ok = true
 	return e, nil

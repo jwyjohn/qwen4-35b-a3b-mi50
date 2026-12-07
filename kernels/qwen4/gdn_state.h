@@ -6,6 +6,109 @@ namespace q4 {
 struct alignas(16) GDNBlock {
   float q[128], k[128], v[256], alpha[2], beta[2];
 };
+// Convolve four successive positions with one register window. Write normalized
+// queries, keys, and values directly in the layout consumed by the recurrent loop.
+__device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, H *history) {
+  constexpr int Steps = 4;
+  auto blocks = reinterpret_cast<GDNBlock *>(run.scores);
+  int n = run.count;
+  for (int task = wave(); task < ((n + Steps - 1) / Steps) * 64; task += waves()) {
+    int t0 = task / 64 * Steps, head = task % 64;
+    int ch = head * 128 + lane();
+    float weights[2][4], window[2][3];
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      int channel = ch + 64 * half;
+      uint2 raw = reinterpret_cast<const uint2 *>(layer.w[GCONV])[channel];
+      const H *encoded = reinterpret_cast<const H *>(&raw);
+#pragma unroll
+      for (int k = 0; k < 4; k++)
+        weights[half][k] = __half2float(encoded[k]);
+#pragma unroll
+      for (int k = 0; k < 3; k++) {
+        int prior = t0 - 3 + k, pos = run.start + prior;
+        window[half][k] = prior >= 0 ? run.r[prior].a[channel]
+                          : pos >= 0 ? __half2float(history[(pos % 3) * 8192 + channel])
+                                     : 0.f;
+      }
+    }
+    for (int t = t0; t < min(t0 + Steps, n); t++) {
+      float pair[2];
+#pragma unroll
+      for (int half = 0; half < 2; half++) {
+        float x = run.r[t].a[ch + 64 * half];
+        float v = x * weights[half][3];
+#pragma unroll
+        for (int k = 0; k < 3; k++)
+          v += window[half][k] * weights[half][k];
+        pair[half] = fp16(silu(v));
+        window[half][0] = window[half][1];
+        window[half][1] = window[half][2];
+        window[half][2] = x;
+      }
+      if (head < 32) {
+        auto &block = blocks[(head % 16) * n + t];
+        float *dst = head < 16 ? block.q : block.k;
+        float norm = fmaf(pair[1], pair[1], pair[0] * pair[0]);
+        float scale = rsqrtf(sum(norm) + 1e-6f);
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+          int j = 64 * half + lane();
+          dst[(j % 16) * 8 + j / 16] = pair[half] * scale;
+        }
+      } else {
+        int valueHead = head - 32;
+        auto &block = blocks[(valueHead / 2) * n + t];
+#pragma unroll
+        for (int half = 0; half < 2; half++)
+          block.v[(valueHead % 2) * 128 + 64 * half + lane()] = pair[half];
+      }
+    }
+  }
+}
+
+// A wave convolves one head at one position. Normalize its query or key
+// before publishing the value. Save the raw input for speculative rollback.
+__device__ __forceinline__ void short_gdn_convolution(const Layer &l, Run &run, const H *history, int idx) {
+  verifier_rows(run.count);
+  for (int task = wave(); task < run.count * 64; task += waves()) {
+    int t = task / 64, head = task % 64, base = head * 128 + lane();
+    float result[2];
+#pragma unroll
+    for (int part = 0; part < 2; part++) {
+      int ch = base + 64 * part;
+      uint2 encoded = reinterpret_cast<const uint2 *>(l.w[GCONV])[ch];
+      auto w = reinterpret_cast<const H *>(&encoded);
+      float current = run.r[t].a[ch];
+      float out = current * __half2float(w[3]);
+#pragma unroll
+      for (int k = 0; k < 3; k++) {
+        int prior = t - 3 + k, pos = run.start + prior;
+        if (pos >= 0) {
+          float in = prior >= 0 ? run.r[prior].a[ch] : __half2float(history[(pos % 3) * 8192 + ch]);
+          out += in * __half2float(w[k]);
+        }
+      }
+      result[part] = fp16(silu(out));
+      if (run.verify)
+        run.verify[t].conv[idx][ch] = H(current);
+    }
+    if (head < 32) {
+      float norm = fmaf(result[1], result[1], result[0] * result[0]);
+      float scale = rsqrtf(sum(norm) + 1e-6f);
+      result[0] *= scale;
+      result[1] *= scale;
+    }
+#pragma unroll
+    for (int part = 0; part < 2; part++) {
+      int ch = base + 64 * part;
+      run.r[t].gu[ch] = result[part];
+      if (run.verify && head >= 16 && head < 32)
+        run.verify[t].key[idx][ch - 2048] = result[part];
+    }
+  }
+}
+
 // Each subgroup retains its FP16 state over the input tile.
 template <int cols, bool Packed>
 __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col, int h) {
@@ -40,27 +143,33 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
       }
     }
     float alpha = Packed ? b.alpha[h % 2] : r.alpha[h], beta = Packed ? b.beta[h % 2] : r.beta[h];
+    // Interleave independent value columns to hide the FP32 FMA dependency.
+    float delta[cols] = {}, out[cols] = {};
+#pragma unroll
+    for (int j = 0; j < keys; j++)
+#pragma unroll
+      for (int c = 0; c < cols; c++) {
+        st[c][j] *= alpha;
+        delta[c] = fmaf(st[c][j], kv[j], delta[c]);
+      }
+#pragma unroll
+    for (int c = 0; c < cols; c++)
+      delta[c] = ((Packed ? b.v[col % 256 + c] : r.gu[4096 + col + c]) - row_sum(delta[c])) * beta;
+#pragma unroll
+    for (int j = 0; j < keys; j++)
+#pragma unroll
+      for (int c = 0; c < cols; c++) {
+        st[c][j] = fp16(fmaf(delta[c], kv[j], st[c][j]));
+        out[c] = fmaf(st[c][j], qv[j], out[c]);
+      }
 #pragma unroll
     for (int c = 0; c < cols; c++) {
-      float pred = 0;
-#pragma unroll
-      for (int j = 0; j < keys; j++) {
-        st[c][j] *= alpha;
-        pred = fmaf(st[c][j], kv[j], pred);
-      }
-      pred = row_sum(pred);
-      float d = ((Packed ? b.v[col % 256 + c] : r.gu[4096 + col + c]) - pred) * beta, out = 0;
-#pragma unroll
-      for (int j = 0; j < keys; j++) {
-        float next = fp16(fmaf(d, kv[j], st[c][j]));
-        st[c][j] = next;
-        out = fmaf(next, qv[j], out);
-      }
-      out = row_sum(out);
+      float value = row_sum(out[c]);
       if (!sub) {
-        r.c[col + c] = fp16(out * rsqrtf(128.f));
-        if (run.verify)
-          run.verify[t].delta[idx][col + c] = d;
+        r.c[col + c] = fp16(value * rsqrtf(128.f));
+        if constexpr (!Packed)
+          if (run.verify)
+            run.verify[t].delta[idx][col + c] = delta[c];
       }
     }
   }
@@ -73,6 +182,7 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
   }
 }
 __device__ bool packed_gdn_input(const Run &run) {
+  verifier_rows(run.count);
   return !run.verify && run.count >= 128 && waves() == 480 &&
          size_t(min(run.count, 256)) * run.scoreStride * sizeof(float) >=
              size_t(run.count) * 16 * sizeof(GDNBlock);

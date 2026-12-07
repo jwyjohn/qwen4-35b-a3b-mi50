@@ -4,6 +4,10 @@
 using namespace q4;
 
 #ifndef QWEN4_VERIFY_ROWS
+extern "C" __global__ void qwen4_gws_init(uint32_t limit) {
+  if (threadIdx.x < 64)
+    __builtin_amdgcn_ds_gws_init(limit, 0);
+}
 extern "C" __global__ void qwen4_geometry(uint64_t *out) {
   if (threadIdx.x == 0) {
     out[0] = sizeof(Row);

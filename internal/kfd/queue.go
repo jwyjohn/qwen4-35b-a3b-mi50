@@ -205,6 +205,13 @@ func (d *Device) NewQueueWithScratch(privateBytes uint32) (*Queue, error) {
 	return q, nil
 }
 
+// AllocateGWS reserves one global wave synchronization resource for this queue.
+func (q *Queue) AllocateGWS() (uint32, error) {
+	args := allocQueueGWSArgs{QueueID: q.id, Count: 1}
+	err := ioctl(q.dev.kfd, iocAllocQueueGWS, unsafe.Pointer(&args))
+	return args.First, err
+}
+
 // Destroy stops the queue. Exiting the process has the same effect.
 func (q *Queue) Destroy() error {
 	a := destroyQueueArgs{QueueID: q.id}

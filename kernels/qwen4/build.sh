@@ -8,5 +8,6 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
     "$compiler" "${flags[@]}" -o target.co target.hip
     for rows in 2 4 8; do
         "$compiler" "${flags[@]}" "-DQWEN4_VERIFY_ROWS=$rows" -o "verify$rows.co" target.hip
+        "$compiler" "${flags[@]}" "-DQWEN4_VERIFY_ROWS=$rows" -DQWEN4_GWS -o "verify${rows}_gws.co" target.hip
     done
 '

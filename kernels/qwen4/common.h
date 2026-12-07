@@ -132,6 +132,18 @@ __device__ float maxval(float x) {
 __device__ float sig(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ float silu(float x) { return x * sig(x); }
 __device__ float fp16(float x) { return __half2float(__float2half(x)); }
+#ifdef QWEN4_GWS
+// One wave per resident workgroup arrives at the queue's hardware barrier.
+__device__ uint32_t initial_epoch(uint32_t *) { return 0; }
+__device__ void sync(uint32_t *, uint32_t &) {
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x < 64)
+    __builtin_amdgcn_ds_gws_barrier(int(gridDim.x) - 1, 0);
+  __syncthreads();
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+#else
 // Every resident block publishes its own sequence. Checking the flags in
 // parallel avoids making all CUs increment the same atomic counter. Each
 // launch starts from its own saved slot. The draft and target own separate pages.
@@ -159,6 +171,7 @@ __device__ void sync(uint32_t *flags, uint32_t &epoch) {
   __syncthreads();
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
+#endif
 template <class T> __device__ T *row(T *p, int t) { return (T *)((char *)p + size_t(t) * sizeof(Row)); }
 __device__ uint32_t halfPair(float x, float y) {
   uint32_t packed;

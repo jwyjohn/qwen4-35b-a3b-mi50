@@ -107,7 +107,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "loaded in %s; VRAM %d/%d MiB\n", time.Since(start), mem.VRAMUsedMiB, mem.VRAMTotalMiB)
+	fmt.Fprintf(os.Stderr, "loaded in %s; VRAM %d/%d MiB; verifier barrier %s\n", time.Since(start), mem.VRAMUsedMiB, mem.VRAMTotalMiB, e.VerifierBarrier())
 	e.Progress = func(done, total int, wall time.Duration) {
 		fmt.Fprintf(os.Stderr, "prefill %d/%d, %s\n", done, total, wall)
 	}

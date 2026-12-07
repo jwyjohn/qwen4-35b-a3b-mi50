@@ -35,6 +35,10 @@ type destroyQueueArgs struct {
 	QueueID, Pad uint32
 }
 
+type allocQueueGWSArgs struct {
+	QueueID, Count, First, Pad uint32
+}
+
 type setMemoryPolicyArgs struct {
 	AltBase, AltSize                              uint64
 	GpuID, DefaultPolicy, AltPolicy, MiscProcFlag uint32
@@ -80,6 +84,7 @@ var (
 	iocAcquireVM       = ioc(iocWrite, 0x15, unsafe.Sizeof(acquireVMArgs{}))
 	iocAllocMemory     = ioc(iocRead|iocWrite, 0x16, unsafe.Sizeof(allocMemoryArgs{}))
 	iocMapMemory       = ioc(iocRead|iocWrite, 0x18, unsafe.Sizeof(mapMemoryArgs{}))
+	iocAllocQueueGWS   = ioc(iocRead|iocWrite, 0x1e, unsafe.Sizeof(allocQueueGWSArgs{}))
 	iocSetXnackMode    = ioc(iocRead|iocWrite, 0x21, 4)
 	iocRuntimeEnable   = ioc(iocRead|iocWrite, 0x25, unsafe.Sizeof(runtimeEnableArgs{}))
 )

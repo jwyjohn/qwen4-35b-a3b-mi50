@@ -478,29 +478,40 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   mark_stage(run, layer, 0);
   // All original QKV rows remain available until the tile finishes. Process
   // time and channels together. Save the most recent three inputs afterwards.
-  for (int i = tid(); i < n * 8192; i += nt()) {
-    int t = i / 8192, ch = i % 8192;
-    float in = r[t].a[ch];
-    const H *w = l.w[GCONV] + ch * 4;
-    float v = in * __half2float(w[3]);
+  bool packed = packed_gdn_input(run);
+  if (n <= 8)
+    short_gdn_convolution(l, run, conv, idx);
+  else if (packed)
+    pack_gdn_convolution(l, run, conv);
+  else
+    for (int i = tid(); i < n * 8192; i += nt()) {
+      int t = i / 8192, ch = i % 8192;
+      float in = r[t].a[ch];
+      const H *w = l.w[GCONV] + ch * 4;
+      float v = in * __half2float(w[3]);
 #pragma unroll
-    for (int k = 0; k < 3; k++) {
-      int prior = t - 3 + k, pos = run.start + prior;
-      if (pos >= 0) {
-        float x = prior >= 0 ? r[prior].a[ch] : __half2float(conv[(pos % 3) * 8192 + ch]);
-        v += x * __half2float(w[k]);
+      for (int k = 0; k < 3; k++) {
+        int prior = t - 3 + k, pos = run.start + prior;
+        if (pos >= 0) {
+          float x = prior >= 0 ? r[prior].a[ch] : __half2float(conv[(pos % 3) * 8192 + ch]);
+          v += x * __half2float(w[k]);
+        }
       }
+      r[t].gu[ch] = fp16(silu(v));
+      if (run.verify)
+        run.verify[t].conv[idx][ch] = H(in);
     }
-    r[t].gu[ch] = fp16(silu(v));
-    if (run.verify)
-      run.verify[t].conv[idx][ch] = H(in);
-  }
   for (int i = tid(); i < n * 32; i += nt()) {
     Row &a = r[i / 32];
     int h = i % 32;
     float x = a.alpha[h] + __half2float(l.w[GDT][h]);
     a.alpha[h] = expf(-expf(__half2float(l.w[GALOG][h])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
     a.beta[h] = sig(a.beta[h]);
+    if (packed) {
+      auto &block = reinterpret_cast<GDNBlock *>(run.scores)[(h / 2) * n + i / 32];
+      block.alpha[h % 2] = a.alpha[h];
+      block.beta[h % 2] = a.beta[h];
+    }
     if (run.verify)
       run.verify[i / 32].alpha[idx][h] = a.alpha[h];
   }
@@ -509,34 +520,22 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     int t = n - min(n, 3) + i / 8192, ch = i % 8192;
     conv[((run.start + t) % 3) * 8192 + ch] = H(r[t].a[ch]);
   }
-  for (int i = wave(); i < n * 32; i += waves()) {
-    int t = i / 32, stream = i % 32, keyHead = stream % 16;
-    float *p = r[t].gu + stream * 128;
-    float v = 0;
-    for (int j = lane(); j < 128; j += 64)
-      v = fmaf(p[j], p[j], v);
-    float scale = rsqrtf(sum(v) + 1e-6f);
-    if (packed_gdn_input(run)) {
-      auto &block = reinterpret_cast<GDNBlock *>(run.scores)[keyHead * n + t];
-      float *dst = stream < 16 ? block.q : block.k;
-      int valueHead = keyHead * 2 + stream / 16;
-      for (int j = lane(); j < 128; j += 64) {
-        dst[(j % 16) * 8 + j / 16] = p[j] * scale;
-        block.v[(stream / 16) * 128 + j] = r[t].gu[4096 + valueHead * 128 + j];
-      }
-      if (!lane()) {
-        block.alpha[stream / 16] = r[t].alpha[valueHead];
-        block.beta[stream / 16] = r[t].beta[valueHead];
-      }
-    } else {
+  if (!packed && n > 8)
+    for (int i = wave(); i < n * 32; i += waves()) {
+      int t = i / 32, stream = i % 32;
+      float *p = r[t].gu + stream * 128;
+      float v = 0;
+      for (int j = lane(); j < 128; j += 64)
+        v = fmaf(p[j], p[j], v);
+      float scale = rsqrtf(sum(v) + 1e-6f);
       for (int j = lane(); j < 128; j += 64) {
         p[j] *= scale;
         if (run.verify && stream >= 16)
-          run.verify[t].key[idx][keyHead * 128 + j] = p[j];
+          run.verify[t].key[idx][(stream - 16) * 128 + j] = p[j];
       }
     }
-  }
-  sync(f, e);
+  if (n > 8)
+    sync(f, e);
   mark_stage(run, layer, 1);
   gdn_recurrent(run, state, idx);
   sync(f, e);
