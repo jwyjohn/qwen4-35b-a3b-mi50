@@ -203,7 +203,7 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
   int n = a.count;
   const H *const *w = a.model->w[layer];
   for (int side = 0; side < 2; side++) {
-    norm(r->res, r->norm, w[side ? DPOST : DIN], D, 1, n, false);
+    norm(r->draftResidual, r->norm, w[side ? DPOST : DIN], D, 1, n, false);
     sync(f, e);
     pack_input(r->norm, r->panelInput, D, n, f, e);
     linear_panel<D, 512>(w[side ? DMPROJ : DAPROJ], r->panelInput, r->idx, n);
@@ -312,7 +312,7 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
     conv_side(r, n, r->result, r->x, base, 1);
     sync(f, e);
     for (int i = tid(); i < n * D; i += nt())
-      r[i / D].res[i % D] += r[i / D].x[i % D];
+      r[i / D].draftResidual[i % D] += r[i / D].x[i % D];
     sync(f, e);
   }
 }
@@ -401,14 +401,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_context(DraftRu
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRun a) {
   uint32_t e = initial_epoch(a.flags);
   for (int i = tid(); i < a.count * D; i += nt())
-    a.r[i / D].res[i % D] = __half2float(a.emb[i]);
+    a.r[i / D].draftResidual[i % D] = __half2float(a.emb[i]);
   sync(a.flags, e);
-  draft_probe(a, a.r[1].res, D, 0);
+  draft_probe(a, a.r[1].draftResidual, D, 0);
   for (int i = 0; i < 5; i++) {
     draft_layer(a, i, e);
-    draft_probe(a, a.r[1].res, D, i + 1);
+    draft_probe(a, a.r[1].draftResidual, D, i + 1);
   }
-  norm(a.r->res, a.r->x, a.model->finalNorm, D, 1, a.count, false);
+  norm(a.r->draftResidual, a.r->x, a.model->finalNorm, D, 1, a.count, false);
   sync(a.flags, e);
   pack_input(a.r[1].x, a.r[1].panelInput, D, a.count - 1, a.flags, e);
   linear_panel<D, 256>(a.model->project, a.r[1].panelInput, a.r[1].lo, a.count - 1);

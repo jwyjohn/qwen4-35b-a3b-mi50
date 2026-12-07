@@ -32,7 +32,10 @@ struct Layer {
 };
 // Each request tile owns these rows. All long-lived tensors live outside the tile.
 struct alignas(16) Row {
-  float res[8192];
+  union {
+    H res[4 * D];
+    float draftResidual[D];
+  };
   float lo[256], inject[4];
   union {
     float x[D];
@@ -221,20 +224,21 @@ __device__ float dot2(uint32_t w, uint32_t x, float a) {
   asm("v_dot2_f32_f16 %0,%1,%2,%0" : "+v"(a) : "v"(w), "v"(x));
   return a;
 }
-__device__ void norm(float *x, float *out, const H *w, int d, int groups, int rows, bool bias = true,
+template <class T> __device__ void norm(T *x, float *out, const H *w, int d, int groups, int rows, bool bias = true,
                      uint32_t *packed = nullptr) {
   verifier_rows(rows);
   for (int i = wave(); i < rows * groups; i += waves()) {
     int g = i % groups;
-    float *src = row(x, i / groups) + g * d, *dst = out ? row(out, i / groups) + g * d : nullptr;
+    const T *src = row(x, i / groups) + g * d;
+    float *dst = out ? row(out, i / groups) + g * d : nullptr;
     float a = 0;
     for (int j = lane(); j < d; j += 64)
-      a = fmaf(src[j], src[j], a);
+      a = fmaf(float(src[j]), float(src[j]), a);
     float s = rsqrtf(sum(a) / d + 1e-6f);
     if (packed) {
       for (int k = lane() * 2; k < d; k += 128) {
-        float v0 = fp16(src[k] * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + k])));
-        float v1 = fp16(src[k + 1] * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + k + 1])));
+        float v0 = fp16(float(src[k]) * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + k])));
+        float v1 = fp16(float(src[k + 1]) * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + k + 1])));
         if (out) {
           dst[k] = v0;
           dst[k + 1] = v1;
@@ -243,7 +247,7 @@ __device__ void norm(float *x, float *out, const H *w, int d, int groups, int ro
       }
     } else {
       for (int j = lane(); j < d; j += 64)
-        dst[j] = fp16(src[j] * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + j])));
+        dst[j] = fp16(float(src[j]) * s * ((bias ? 1.f : 0.f) + __half2float(w[g * d + j])));
     }
   }
 }

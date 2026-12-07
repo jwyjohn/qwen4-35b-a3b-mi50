@@ -43,7 +43,7 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
     }
     for (int i = tid(); i < run.count * 4 * D; i += nt()) {
       int t = i / (4 * D);
-      r[t].res[i % (4 * D)] = __half2float(run.emb[t * D + i % D]);
+      r[t].res[i % (4 * D)] = run.emb[t * D + i % D];
     }
     sync(run.barrier, epoch);
   }

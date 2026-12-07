@@ -11,13 +11,16 @@ __device__ void norm_control(Row *rows, const H *weights, int count) {
   for (int job = blockIdx.x; job < count * 4; job += gridDim.x) {
     Row &r = rows[job / 4];
     int base = (job % 4) * D;
-    auto src = reinterpret_cast<const float4 *>(r.res + base);
+    auto src = reinterpret_cast<const uint2 *>(r.res + base);
     auto w = reinterpret_cast<const uint2 *>(weights + base);
     float4 input[2];
     float norm2 = 0;
 #pragma unroll
     for (int k = 0; k < 2; k++) {
-      float4 v = src[k * 256 + lid];
+      uint2 packed = src[k * 256 + lid];
+      auto lo = __half22float2(*reinterpret_cast<const __half2 *>(&packed.x));
+      auto hi = __half22float2(*reinterpret_cast<const __half2 *>(&packed.y));
+      float4 v = make_float4(lo.x, lo.y, hi.x, hi.y);
       input[k] = v;
       norm2 = fmaf(v.x, v.x, norm2);
       norm2 = fmaf(v.y, v.y, norm2);
@@ -138,7 +141,7 @@ __device__ __noinline__ void inject_norm(Row *r, int n, const H *weight) {
 #pragma unroll 4
     for (int k = 0; k < D / 64; k++) {
       int j = k * 64 + lane();
-      float v = fp16(a.res[off + j] + factor * a.result[j]);
+      float v = fp16(float(a.res[off + j]) + factor * a.result[j]);
       value[k] = v;
       a.res[off + j] = v;
       sum2 = fmaf(v, v, sum2);
@@ -253,7 +256,7 @@ __device__ void inject(Row *r, int n, uint32_t *f, uint32_t &e) {
   for (int i = tid(); i < n * 4 * D; i += nt()) {
     Row &a = r[i / (4 * D)];
     int j = i % (4 * D);
-    a.res[j] = fp16(a.res[j] + a.inject[j / D] * a.result[j % D]);
+    a.res[j] = fp16(float(a.res[j]) + a.inject[j / D] * a.result[j % D]);
   }
   sync(f, e);
 }
@@ -300,7 +303,7 @@ __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
       run.cache->ple[(pos % 9) * 4 * D + j] = H(r[t].mix[j]);
       if (run.verify)
         run.verify[t].ple[j] = H(r[t].mix[j]);
-      r[t].res[j] = fp16(r[t].res[j] + r[t].a[j] + silu(v));
+      r[t].res[j] = fp16(float(r[t].res[j]) + r[t].a[j] + silu(v));
     }
   }
   sync(f, e);
