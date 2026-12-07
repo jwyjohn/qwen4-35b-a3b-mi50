@@ -16,7 +16,9 @@ __device__ __forceinline__ size_t qsa_kv_group(int position, int head, int kind,
 // Eight lanes load one selected key for all eight GQA heads. Multiply by the
 // trained G64 scale after each partial dot. This keeps FP16 queries and reads
 // each INT8 value once. Neighboring queries can select different key sets.
-template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cache) {
+template <int shards = 1, int heads = 8> __device__ void grouped_attention(Run &run, QCache cache) {
+  static_assert(heads == 1 || heads == 2 || heads == 4 || heads == 8);
+  constexpr int packets = 16 / heads;
   verifier_rows(run.count);
   auto sm = workgroup_scratch();
   auto val = reinterpret_cast<uint32_t (*)[256]>(sm);
@@ -25,19 +27,20 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
   auto prob = reinterpret_cast<uint32_t (*)[16]>(sm + 5376);
   float *peak = reinterpret_cast<float *>(sm + 5504), *den = peak + 8, *shrink = den + 8;
   int lid = threadIdx.x, key = lid / 8, part = lid % 8;
-  for (int job = blockIdx.x; job < run.count * 2 * shards; job += gridDim.x) {
-    int t = job / (2 * shards), kvHead = job / shards % 2, shard = job % shards, pos = run.start + t,
-        groups = (pos + 1) / 4;
+  for (int job = blockIdx.x; job < run.count * packets * shards; job += gridDim.x) {
+    int t = job / (packets * shards), packet = job / shards % packets;
+    int kvHead = packet / (8 / heads), shard = job % shards;
+    int pos = run.start + t, groups = (pos + 1) / 4;
     int full = min(groups, 512) * 4, length = full + (pos + 1) % 4, first = length * shard / shards,
         end = length * (shard + 1) / shards;
     Row &r = run.r[t];
-    float result[8] = {};
-    for (int j = lid; j < 1024; j += 256) {
+    float result[heads] = {};
+    for (int j = lid; j < heads * 128; j += 256) {
       int h = j / 128, k = j % 128;
-      const float *p = r.a + (kvHead * 8 + h) * 512 + 2 * k;
+      const float *p = r.a + (packet * heads + h) * 512 + 2 * k;
       query[h][k] = halfPair(p[0], p[1]);
     }
-    if (lid < 8) {
+    if (lid < heads) {
       peak[lid] = -INFINITY;
       den[lid] = 0;
     }
@@ -50,7 +53,7 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
                               : 4 * run.selected[t * 512 + j / 4] + j % 4;
       size_t off = size_t(p) * 1024 + kvHead * 256 + part * 16;
       size_t keyOffset = qsa_kv_group(p, kvHead, 0, part / 4) + (part % 4) * 16;
-      float sums[8] = {};
+      float sums[heads] = {};
 #pragma unroll
       for (int u = 0; u < 2; u++) {
         uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + keyOffset + 1024 * u);
@@ -76,14 +79,14 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
         uint4 k0 = make_uint4(keys[0], keys[1], keys[2], keys[3]);
         uint4 k1 = make_uint4(keys[4], keys[5], keys[6], keys[7]);
 #pragma unroll
-        for (int h = 0; h < 8; h++) {
+        for (int h = 0; h < heads; h++) {
           const uint4 *q = reinterpret_cast<const uint4 *>(query[h] + u * 64 + part * 8);
           float d = packed_dot8(k1, q[1], packed_dot8(k0, q[0], 0.f));
           sums[h] = fmaf(d, sk, sums[h]);
         }
       }
 #pragma unroll
-      for (int h = 0; h < 8; h++) {
+      for (int h = 0; h < heads; h++) {
         float d = sums[h];
         d += lane_move<0x104>(d);
         d += lane_move<0x102>(d);
@@ -92,42 +95,44 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
           scores[h][key] = j < end ? d / 16.f : -INFINITY;
       }
       __syncthreads();
-      int h = lid / 32, c = lid % 32;
-      float d = scores[h][c], mx = fmaxf(d, __shfl_xor(d, 16));
-      mx = fmaxf(mx, lane_move<0x118>(mx));
-      mx = fmaxf(mx, lane_move<0x114>(mx));
-      mx = fmaxf(mx, lane_move<0x112>(mx));
-      mx = fmaxf(mx, lane_move<0x111>(mx));
-      mx = last_in_row(mx);
-      float old = peak[h], m = fmaxf(old, mx), v = expf(d - m), total = v, next = lane_move<0x101>(v);
-      total += __shfl_xor(total, 16);
-      total += lane_move<0x108>(total);
-      total += lane_move<0x104>(total);
-      total += lane_move<0x102>(total);
-      total += lane_move<0x101>(total);
-      if (!(c & 1))
-        prob[h][c / 2] = halfPair(v, next);
-      if (!c) {
-        float factor = expf(old - m);
-        shrink[h] = factor;
-        peak[h] = m;
-        den[h] = den[h] * factor + total;
+      if (lid < heads * 32) {
+        int h = lid / 32, c = lid % 32;
+        float d = scores[h][c], mx = fmaxf(d, __shfl_xor(d, 16));
+        mx = fmaxf(mx, lane_move<0x118>(mx));
+        mx = fmaxf(mx, lane_move<0x114>(mx));
+        mx = fmaxf(mx, lane_move<0x112>(mx));
+        mx = fmaxf(mx, lane_move<0x111>(mx));
+        mx = last_in_row(mx);
+        float old = peak[h], m = fmaxf(old, mx), v = expf(d - m), total = v, next = lane_move<0x101>(v);
+        total += __shfl_xor(total, 16);
+        total += lane_move<0x108>(total);
+        total += lane_move<0x104>(total);
+        total += lane_move<0x102>(total);
+        total += lane_move<0x101>(total);
+        if (!(c & 1))
+          prob[h][c / 2] = halfPair(v, next);
+        if (!c) {
+          float factor = expf(old - m);
+          shrink[h] = factor;
+          peak[h] = m;
+          den[h] = den[h] * factor + total;
+        }
       }
       __syncthreads();
 #pragma unroll
-      for (int h = 0; h < 8; h++)
+      for (int h = 0; h < heads; h++)
         result[h] *= shrink[h];
       for (int k = 0; k < min(32, end - start); k += 2) {
         uint32_t values = val[k / 2][lid];
 #pragma unroll
-        for (int h = 0; h < 8; h++)
+        for (int h = 0; h < heads; h++)
           result[h] = dot2(values, prob[h][k / 2], result[h]);
       }
       __syncthreads();
     }
 #pragma unroll
-    for (int h = 0; h < 8; h++) {
-      int head = kvHead * 8 + h;
+    for (int h = 0; h < heads; h++) {
+      int head = packet * heads + h;
       if constexpr (shards == 1)
         r.y[head * 256 + lid] = fp16(result[h] / den[h] * sig(r.a[head * 512 + 256 + lid]));
       else {

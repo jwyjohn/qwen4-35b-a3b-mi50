@@ -246,9 +246,17 @@ __device__ void qsa_attention(Run &run, int layer, uint32_t &epoch) {
   QCache cache = run.cache->q[layer / 4];
   // Keep the same six partials for the serial target and for every verifier width.
   int shards = n < 16 ? 6 : 1;
-  if (shards == 6)
-    grouped_attention<6>(run, cache);
-  else if (n >= 128)
+  if (shards == 6) {
+#if QWEN4_VERIFY_ROWS >= 1 && QWEN4_VERIFY_ROWS <= 5
+    // At long context, spread a narrow verifier across more CUs. Each head
+    // still reduces the same six key shards in the same order.
+    constexpr int heads = QWEN4_VERIFY_ROWS <= 2 ? QWEN4_VERIFY_ROWS : 4;
+    if (run.start >= 2048)
+      grouped_attention<6, heads>(run, cache);
+    else
+#endif
+      grouped_attention<6>(run, cache);
+  } else if (n >= 128)
     prefill_attention(run, cache);
   else
     grouped_attention<1>(run, cache);
