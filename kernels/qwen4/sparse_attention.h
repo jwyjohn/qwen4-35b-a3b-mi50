@@ -234,14 +234,16 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
           }
         }
         // Lane p holds head h XOR p in slot h. At each exchange the partner
-        // supplies the matching head. Each lane finishes one full score.
+        // supplies the matching head. Reversing eight lanes and then four
+        // exchanges the two four-lane halves. The quad permutations exchange
+        // pairs and adjacent lanes in the two remaining steps.
 #pragma unroll
         for (int h = 0; h < 4; h++)
-          dots[h] += __shfl_xor(dots[h + 4], 4);
+          dots[h] += lane_move<0x1b>(lane_move<0x141>(dots[h + 4]));
 #pragma unroll
         for (int h = 0; h < 2; h++)
-          dots[h] += __shfl_xor(dots[h + 2], 2);
-        float score = dots[0] + __shfl_xor(dots[1], 1);
+          dots[h] += lane_move<0x4e>(dots[h + 2]);
+        float score = dots[0] + lane_move<0xb1>(dots[1]);
         tile.scores[part][slot] = j < end ? score / 16.f : -INFINITY;
       }
       __syncthreads();

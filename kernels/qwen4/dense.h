@@ -150,7 +150,7 @@ __device__ __forceinline__ float scaled_half(float value, float scale) {
 }
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
-template <int Width, int Columns, bool Listed = false, bool Greedy = false>
+template <int Width, int Columns, bool Listed = false, bool Greedy = false, int GroupOffset = 0>
 __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
                                             const int *selected = nullptr) {
   // A verifier block has up to eight rows. One lane tracks one vocabulary column per row.
@@ -161,7 +161,24 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
   const int groups = k / 32, tiles = m / Columns;
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
   auto partial = reinterpret_cast<float(*)[Width][Columns]>(workgroup_scratch());
-  for (int job = blockIdx.x; job < ((n + Width - 1) / Width) * tiles; job += gridDim.x) {
+  constexpr bool stageInputs = Greedy && Width != 2;
+  auto inputGroups = reinterpret_cast<uint4 *>(workgroup_scratch() + 4 * Width * Columns);
+  if constexpr (stageInputs) {
+    // Every vocabulary panel uses the same activations. Store both vectors
+    // of a G32 group together for each position in the verification block.
+    static_assert(4 * Width * Columns * sizeof(float) + Width * D <= 32768);
+    for (int i = lid; i < Width * (D / 16); i += 256) {
+      int t = i / (D / 16), vector = i % (D / 16);
+      int slot = ((vector / 2) * Width + t) * 2 + vector % 2;
+      inputGroups[slot] = reinterpret_cast<const uint4 *>(r[min(t, n - 1)].denseInput)[vector];
+    }
+    __syncthreads();
+  }
+  int first = blockIdx.x;
+  if constexpr (GroupOffset != 0)
+    if (gridDim.x == 120)
+      first = (first + GroupOffset) % 120;
+  for (int job = first; job < ((n + Width - 1) / Width) * tiles; job += gridDim.x) {
     const int t0 = job / tiles * Width, c = job % tiles * Columns + ch;
     // Listed vocabulary panels contain 512 consecutive rows. The output stays compact.
     const int weightColumn = Listed ? 512 * selected[c / 512] + c % 512 : c;
@@ -174,7 +191,11 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
       float scale = __half2float(reinterpret_cast<const H *>(p)[c % 64]);
 #pragma unroll
       for (int t = 0; t < Width; t++) {
-        const auto *x = reinterpret_cast<const uint4 *>(r[min(t0 + t, n - 1)].denseInput + 32 * g);
+        const uint4 *x;
+        if constexpr (stageInputs)
+          x = inputGroups + (g * Width + t) * 2;
+        else
+          x = reinterpret_cast<const uint4 *>(r[min(t0 + t, n - 1)].denseInput + 32 * g);
         uint4 a = x[0], b = x[1];
         uint32_t v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
         int dot = 0;
@@ -285,7 +306,11 @@ __device__ __forceinline__ void gdn_wave_columns(const H *weight, Row *rows, flo
 }
 template <int Width> __device__ __noinline__ void gdn_verify_input(const Layer &layer, Row *rows) {
   constexpr int qkvPanels = 8192 / 8, zPanels = 4096 / 4;
-  for (int job = wave(); job < qkvPanels + zPanels; job += waves()) {
+  int first = wave();
+  if constexpr (Width == 3)
+    if (gridDim.x == 120)
+      first = (first + 128) % 480;
+  for (int job = first; job < qkvPanels + zPanels; job += waves()) {
     if (job < qkvPanels)
       gdn_wave_columns<Width, 8>(layer.w[GQKV], rows, rows->a, job);
     else

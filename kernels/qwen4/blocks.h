@@ -466,7 +466,12 @@ __device__ __noinline__ bool shared_verifier_product(const Layer &l, Row *r) {
     const uint8_t *gate = dense_bytes(l.w[SG]), *up = dense_bytes(l.w[SU]);
     auto partial = reinterpret_cast<float(*)[rows][2 * columns]>(workgroup_scratch());
     int lid = threadIdx.x, group = lid / columns, ch = lid % columns;
-    for (int panel = blockIdx.x; panel < 512 / columns; panel += gridDim.x) {
+    int first = blockIdx.x;
+    // The router uses groups 0..63. Give the extra shared panels to groups 64..71.
+    if constexpr (rows == 2 || rows == 3)
+      if (gridDim.x == 120)
+        first = (first + 56) % 120;
+    for (int panel = first; panel < 512 / columns; panel += gridDim.x) {
       int col = panel * columns + ch;
       size_t off = (size_t(col / 64) * groups + group) * 1152;
       const auto *g = gate + off, *u = up + off;
@@ -813,7 +818,13 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e, bool convo
     if constexpr (!ProjectionReady) {
       if (dense_w4(l.w[GQKV]))
         prepare_dense<D>(r, r->panelInput, n, f, e);
-#if QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
+#if QWEN4_VERIFY_ROWS == 2
+      if (dense_w4(l.w[GQKV])) {
+        // QKV and Z each have 256 panels. Separate their final 16 panels from the gates.
+        dense_short<2, 32, false, false, 16>(dense_bytes(l.w[GQKV]), r, r->a, D, 8192, n, 0);
+        dense_short<2, 16, false, false, 32>(dense_bytes(l.w[GZ]), r, r->b, D, 4096, n, 0);
+      } else
+#elif QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
       if (dense_w4(l.w[GQKV]))
         gdn_verify_input<QWEN4_VERIFY_ROWS>(l, r);
       else
