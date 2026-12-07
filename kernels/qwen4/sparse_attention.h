@@ -148,7 +148,7 @@ struct alignas(16) SparsePrefillTile {
 static_assert(sizeof(SparsePrefillTile) <= 32 * 1024);
 
 __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
-  constexpr int T = 64, CachedHeads = 4;
+  constexpr int T = 64, CachedHeads = 2;
   auto &tile = *reinterpret_cast<SparsePrefillTile *>(workgroup_scratch());
   int lid = threadIdx.x, key = lid / 8, part = lid % 8;
   for (int job = blockIdx.x; job < run.count * 2; job += gridDim.x) {
@@ -159,22 +159,26 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
     for (int i = lid; i < 1024; i += 256) {
       int h = i / 128, k = i % 128;
       const float *p = r.a + (kvHead * 8 + h) * 512 + 2 * k;
-      tile.query[h][k] = halfPair(p[0], p[1]);
+      // Permute the head before staging. Adjacent eight-lane groups own one key.
+      // Swap the two four-word query vectors to distribute LDS bank accesses.
+      int partForWord = (k / 8) % 8;
+      int word = k ^ (((k >> 2) ^ (k >> 3)) & 4);
+      tile.query[h ^ partForWord][word] = halfPair(p[0], p[1]);
     }
     if (lid < 8) {
       tile.peak[lid] = -INFINITY;
       tile.denominator[lid] = 0;
     }
     __syncthreads();
-    // Keep four query heads in registers. LDS supplies the other four.
+    int vectorOrder = ((part >> 1) ^ (part >> 2)) & 1;
     uint4 cachedQuery[CachedHeads][2][2];
 #pragma unroll
     for (int h = 0; h < CachedHeads; h++)
 #pragma unroll
       for (int u = 0; u < 2; u++) {
         auto p = reinterpret_cast<const uint4 *>(tile.query[h] + u * 64 + part * 8);
-        cachedQuery[h][u][0] = p[0];
-        cachedQuery[h][u][1] = p[1];
+        cachedQuery[h][u][0] = p[vectorOrder];
+        cachedQuery[h][u][1] = p[vectorOrder ^ 1];
       }
     for (int start = 0; start < end; start += T) {
 #pragma unroll
@@ -204,21 +208,22 @@ __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
 #pragma unroll
           for (int h = 0; h < 8; h++) {
             const uint4 *q = reinterpret_cast<const uint4 *>(tile.query[h] + u * 64 + part * 8);
-            uint4 q0 = h < CachedHeads ? cachedQuery[h][u][0] : q[0],
-                  q1 = h < CachedHeads ? cachedQuery[h][u][1] : q[1];
+            uint4 q0 = h < CachedHeads ? cachedQuery[h][u][0] : q[vectorOrder],
+                  q1 = h < CachedHeads ? cachedQuery[h][u][1] : q[vectorOrder ^ 1];
             float d = packed_dot8(k1, q1, packed_dot8(k0, q0, 0.f));
             dots[h] = fmaf(d, keyScale, dots[h]);
           }
         }
+        // Lane p holds head h XOR p in slot h. At each exchange the partner
+        // supplies the matching head. Each lane finishes one full score.
 #pragma unroll
-        for (int h = 0; h < 8; h++) {
-          float d = dots[h];
-          d += lane_move<0x104>(d);
-          d += lane_move<0x102>(d);
-          d += lane_move<0x101>(d);
-          if (!part)
-            tile.scores[h][slot] = j < end ? d / 16.f : -INFINITY;
-        }
+        for (int h = 0; h < 4; h++)
+          dots[h] += __shfl_xor(dots[h + 4], 4);
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+          dots[h] += __shfl_xor(dots[h + 2], 2);
+        float score = dots[0] + __shfl_xor(dots[1], 1);
+        tile.scores[part][slot] = j < end ? score / 16.f : -INFINITY;
       }
       __syncthreads();
       for (int h = lid / 64; h < 8; h += 4) {
