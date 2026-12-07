@@ -22,6 +22,9 @@ var Qwen4GWS []byte
 //go:embed qwen4/gdn_projection.co
 var Qwen4Projection []byte
 
+//go:embed qwen4/verify1.co
+var Qwen4Verify1 []byte
+
 //go:embed qwen4/verify2.co
 var Qwen4Verify2 []byte
 
@@ -42,6 +45,9 @@ var Qwen4Verify7 []byte
 
 //go:embed qwen4/verify8.co
 var Qwen4Verify8 []byte
+
+//go:embed qwen4/verify1_gws.co
+var Qwen4Verify1GWS []byte
 
 //go:embed qwen4/verify2_gws.co
 var Qwen4Verify2GWS []byte

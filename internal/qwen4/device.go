@@ -150,6 +150,7 @@ func OpenGPU() (*GPU, error) {
 		code  []byte
 		gws   bool
 	}{
+		{1, kernels.Qwen4Verify1, false}, {1, kernels.Qwen4Verify1GWS, true},
 		{2, kernels.Qwen4Verify2, false}, {2, kernels.Qwen4Verify2GWS, true},
 		{3, kernels.Qwen4Verify3, false}, {3, kernels.Qwen4Verify3GWS, true},
 		{4, kernels.Qwen4Verify4, false}, {4, kernels.Qwen4Verify4GWS, true},
