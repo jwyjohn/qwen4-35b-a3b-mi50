@@ -98,13 +98,19 @@ func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime ti
 			costs[w] = p.cost[low] + (p.cost[high]-p.cost[low])*time.Duration(w-low)/time.Duration(high-low)
 		}
 	}
-	best := rows
-	for w := rows - 1; w >= 2; w-- {
-		if admitted[w]*float64(costs[best]+p.draftCost) > 1.03*admitted[best]*float64(costs[w]+p.draftCost) {
-			best = w
-		}
+	// Choose the shortest block within two percent of the best estimated
+	// throughput. Extra rows near a tie read more expert weights on rejection.
+	var rates [9]float64
+	var best float64
+	for w := 2; w <= rows; w++ {
+		rates[w] = admitted[w] / float64(max(costs[w]+p.draftCost, time.Nanosecond))
+		best = max(best, rates[w])
 	}
-	return best
+	width := 2
+	for rates[width] < 0.98*best {
+		width++
+	}
+	return width
 }
 
 // The draft reads contiguous panels of the shared output head.

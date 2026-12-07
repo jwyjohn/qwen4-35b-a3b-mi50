@@ -43,11 +43,18 @@ func TestVerificationWidthUsesAdmittedEdges(t *testing.T) {
 	if n := p.width(confidence, 8, 5*time.Millisecond, true); n != 8 {
 		t.Fatalf("high acceptance chose %d rows", n)
 	}
-	for range 32 {
+	for range 4 {
 		p.observeEdge(0.99, false, true, 0)
 	}
 	if n := p.width(confidence, 8, 5*time.Millisecond, true); n != 4 {
 		t.Fatalf("rejected edges chose %d rows", n)
+	}
+	// Repeated first-edge rejection puts extra rows within the tie margin.
+	for range 28 {
+		p.observeEdge(0.99, false, true, 0)
+	}
+	if n := p.width(confidence, 8, 5*time.Millisecond, true); n != 2 {
+		t.Fatalf("near-equal rates chose %d rows", n)
 	}
 	// A faster two-row path wins once additional proposals have low admission.
 	for range 24 {
