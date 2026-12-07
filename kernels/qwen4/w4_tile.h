@@ -39,7 +39,7 @@ __device__ __forceinline__ void w4_tile(const uint8_t *base, int K, const Operan
       }
       const uint8_t *src = base + (panel * (K / 32) + block + group) * 1152;
       uint4 pack = reinterpret_cast<const uint4 *>(src + 128)[ch];
-      scale[group][lc] = __half2float(reinterpret_cast<const H *>(src)[ch]);
+      scale[group][lc] = __half2float(__ushort_as_half(global_scales(src)[ch]));
       uint32_t words[] = {pack.x, pack.y, pack.z, pack.w};
 #pragma unroll
       for (int j = 0; j < 4; j++) {

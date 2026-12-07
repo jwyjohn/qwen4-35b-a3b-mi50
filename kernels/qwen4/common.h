@@ -4,6 +4,12 @@
 #include <stdint.h>
 namespace q4 {
 using H = __half;
+// Weight and KV group scales are resident in VRAM. Keep the global address
+// space on gfx906 when fetching their FP16 encodings.
+using GlobalScale = const uint16_t __attribute__((address_space(1)));
+__device__ __forceinline__ GlobalScale *global_scales(const void *p) {
+  return reinterpret_cast<GlobalScale *>(uintptr_t(p));
+}
 constexpr int D = 2048;
 constexpr int Vocab = 248320;
 constexpr int draftPanelSize = 256;

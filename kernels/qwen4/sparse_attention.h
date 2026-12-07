@@ -168,9 +168,7 @@ __device__ __forceinline__ uint32_t sparse_value_pair(const SparsePrefillTile &t
 __device__ __forceinline__ void sparse_prefill_jobs(Run &run, QCache cache) {
   constexpr int T = 64, CachedHeads = 2;
   auto &tile = *reinterpret_cast<SparsePrefillTile *>(workgroup_scratch());
-  // These scales reside in device memory. Use gfx906 global half-word loads.
-  using GlobalScale = const uint16_t __attribute__((address_space(1)));
-  auto scales = reinterpret_cast<GlobalScale *>(uintptr_t(cache.scales));
+  auto scales = global_scales(cache.scales);
   int lid = threadIdx.x, key = lid / 8, part = lid % 8;
   for (int job = blockIdx.x; job < run.count * 2; job += gridDim.x) {
     int t = job / 2, kvHead = job % 2, pos = run.start + t, groups = (pos + 1) / 4,
