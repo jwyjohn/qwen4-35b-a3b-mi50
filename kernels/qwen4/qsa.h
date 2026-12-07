@@ -194,6 +194,8 @@ __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
   int shards = n < 16 ? 6 : 1;
   if (shards == 6)
     grouped_attention<6>(run, cache);
+  else if (n >= 128)
+    prefill_attention(run, cache);
   else
     grouped_attention<1>(run, cache);
   if (shards != 1) {

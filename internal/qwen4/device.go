@@ -134,6 +134,7 @@ type Engine struct {
 	verifyLog                               uint64
 	prefix                                  prefixCache
 	trace                                   *kfd.Buffer
+	traceAll                                bool
 	*GPU
 	Model                     *Pack
 	args                      runArgs
@@ -385,7 +386,8 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	e.args.Logits = e.deviceLogits.VA
 	e.args.Scores = alloc(uint64(min(tile, 256)*stride*4), kfd.VRAM).VA
 	e.args.Selected = alloc(uint64(tile*512*4), kfd.VRAM).VA
-	if os.Getenv("QWEN4_PROFILE") != "" {
+	if profile := os.Getenv("QWEN4_PROFILE"); profile != "" {
+		e.traceAll = profile == "all"
 		e.trace = alloc(8192, kfd.GTT)
 		e.deviceTrace = alloc(8192, kfd.VRAM)
 		e.args.Ticks = e.deviceTrace.VA
@@ -501,7 +503,7 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
 	if err = dispatch(e.GPU, kernel, e.targetGroups, &arg); err != nil {
 		return err
 	}
-	if e.trace != nil && (e.Position < e.tile*2 || n <= 8 || e.Position%8192 == 0) {
+	if e.trace != nil && (e.traceAll || e.Position < e.tile*2 || n <= 8 || e.Position%8192 == 0) {
 		wall := time.Since(begin)
 		if err = e.copy(e.deviceTrace.VA, e.trace.VA, 8192); err != nil {
 			return err
@@ -542,9 +544,10 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
 }
 
 func (e *Engine) reportTrace(rows int, wall time.Duration) {
-	times := unsafe.Slice((*uint64)(e.trace.Ptr()), 440)
+	times := unsafe.Slice((*uint64)(e.trace.Ptr()), 600)
 	var hc, gdn, qsa, fp, w4 uint64
 	var stages [2][5]uint64
+	var experts [2][4]uint64
 	for i := 0; i < 40; i++ {
 		t := times[i*6 : i*6+6]
 		hc += t[1] - t[0] + t[3] - t[2] + t[5] - t[4]
@@ -564,13 +567,22 @@ func (e *Engine) reportTrace(rows int, wall time.Duration) {
 		} else {
 			gdn += t[2] - t[1]
 		}
+		precision := 0
 		if i == 0 || i == 6 || i == 7 || i == 22 {
+			precision = 1
 			fp += t[4] - t[3]
 		} else {
 			w4 += t[4] - t[3]
 		}
+		start = t[3]
+		for j := 0; j < 3; j++ {
+			next := times[440+i*4+j]
+			experts[precision][j] += next - start
+			start = next
+		}
+		experts[precision][3] += t[4] - start
 	}
-	fmt.Fprintf(os.Stderr, "target start=%d rows=%d wall=%s ticks hc=%d gdn=%d qsa=%d fp16_moe=%d w4_moe=%d gdn_stages=%v qsa_stages=%v\n", e.Position, rows, wall, hc, gdn, qsa, fp, w4, stages[0], stages[1])
+	fmt.Fprintf(os.Stderr, "target start=%d rows=%d wall=%s ticks hc=%d gdn=%d qsa=%d fp16_moe=%d w4_moe=%d gdn_stages=%v qsa_stages=%v w4_stages=%v fp16_stages=%v\n", e.Position, rows, wall, hc, gdn, qsa, fp, w4, stages[0], stages[1], experts[0], experts[1])
 }
 
 type MemoryStats struct {

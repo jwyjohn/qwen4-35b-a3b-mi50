@@ -136,4 +136,127 @@ template <int shards = 1> __device__ void grouped_attention(Run &run, QCache cac
     __syncthreads();
   }
 }
+// Keep INT8 value bytes during the score pass. One pair conversion then
+// supplies the same two FP16 values to all eight grouped query heads.
+struct alignas(16) SparsePrefillTile {
+  int8_t values[64][256];
+  uint32_t valueScales[64][4], query[8][128];
+  float scores[8][64];
+  uint32_t probabilities[8][32];
+  float peak[8], denominator[8], rescale[8];
+};
+static_assert(sizeof(SparsePrefillTile) <= 32 * 1024);
+
+__device__ void prefill_attention(Run &run, QCache cache) {
+  constexpr int T = 64, CachedHeads = 4;
+  auto &tile = *reinterpret_cast<SparsePrefillTile *>(workgroup_scratch());
+  int lid = threadIdx.x, key = lid / 8, part = lid % 8;
+  for (int job = blockIdx.x; job < run.count * 2; job += gridDim.x) {
+    int t = job / 2, kvHead = job % 2, pos = run.start + t, groups = (pos + 1) / 4,
+        full = min(groups, 512) * 4, end = full + (pos + 1) % 4;
+    Row &r = run.r[t];
+    float result[8] = {};
+    for (int i = lid; i < 1024; i += 256) {
+      int h = i / 128, k = i % 128;
+      const float *p = r.a + (kvHead * 8 + h) * 512 + 2 * k;
+      tile.query[h][k] = halfPair(p[0], p[1]);
+    }
+    if (lid < 8) {
+      tile.peak[lid] = -INFINITY;
+      tile.denominator[lid] = 0;
+    }
+    __syncthreads();
+    // Keep four query heads in registers. LDS supplies the other four.
+    uint4 cachedQuery[CachedHeads][2][2];
+#pragma unroll
+    for (int h = 0; h < CachedHeads; h++)
+#pragma unroll
+      for (int u = 0; u < 2; u++) {
+        auto p = reinterpret_cast<const uint4 *>(tile.query[h] + u * 64 + part * 8);
+        cachedQuery[h][u][0] = p[0];
+        cachedQuery[h][u][1] = p[1];
+      }
+    for (int start = 0; start < end; start += T) {
+#pragma unroll
+      for (int step = 0; step < T; step += 32) {
+        int slot = step + key, j = start + slot;
+        int p = j >= end        ? 0
+                : j >= full     ? groups * 4 + j - full
+                : groups <= 512 ? j
+                                : 4 * run.selected[t * 512 + j / 4] + j % 4;
+        size_t off = size_t(p) * 1024 + kvHead * 256 + part * 16;
+        float dots[8] = {};
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+          uint4 kp = *reinterpret_cast<const uint4 *>(cache.kv + off + 128 * u);
+          reinterpret_cast<uint4 *>(tile.values[slot])[8 * u + part] =
+              *reinterpret_cast<const uint4 *>(cache.kv + off + 512 + 128 * u);
+          float keyScale = __half2float(cache.scales[off / 64 + 2 * u]);
+          if (!(part % 4))
+            tile.valueScales[slot][2 * u + part / 4] =
+                reinterpret_cast<const uint16_t *>(cache.scales)[off / 64 + 8 + 2 * u];
+          uint32_t kw[] = {kp.x, kp.y, kp.z, kp.w}, keys[8];
+#pragma unroll
+          for (int c = 0; c < 8; c++)
+            keys[c] = unpack_i8_pair(kw[c / 2] ^ 0x80808080u, c & 1 ? 0x04030402u : 0x04010400u);
+          uint4 k0 = make_uint4(keys[0], keys[1], keys[2], keys[3]),
+                k1 = make_uint4(keys[4], keys[5], keys[6], keys[7]);
+#pragma unroll
+          for (int h = 0; h < 8; h++) {
+            const uint4 *q = reinterpret_cast<const uint4 *>(tile.query[h] + u * 64 + part * 8);
+            uint4 q0 = h < CachedHeads ? cachedQuery[h][u][0] : q[0],
+                  q1 = h < CachedHeads ? cachedQuery[h][u][1] : q[1];
+            float d = packed_dot8(k1, q1, packed_dot8(k0, q0, 0.f));
+            dots[h] = fmaf(d, keyScale, dots[h]);
+          }
+        }
+#pragma unroll
+        for (int h = 0; h < 8; h++) {
+          float d = dots[h];
+          d += lane_move<0x104>(d);
+          d += lane_move<0x102>(d);
+          d += lane_move<0x101>(d);
+          if (!part)
+            tile.scores[h][slot] = j < end ? d / 16.f : -INFINITY;
+        }
+      }
+      __syncthreads();
+      for (int h = lid / 64; h < 8; h += 4) {
+        int c = lane();
+        float d = tile.scores[h][c];
+        float old = tile.peak[h], m = fmaxf(old, maxval(d));
+        float v = expf(d - m), total = sum(v), next = lane_move<0x101>(v);
+        if (!(c & 1))
+          tile.probabilities[h][c / 2] = halfPair(v, next);
+        if (!c) {
+          float factor = expf(old - m);
+          tile.peak[h] = m;
+          tile.rescale[h] = factor;
+          tile.denominator[h] = tile.denominator[h] * factor + total;
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int h = 0; h < 8; h++)
+        result[h] *= tile.rescale[h];
+      // An odd tail has zero probability in the padded lane.
+      for (int k = 0; k < min(T, end - start); k += 2) {
+        auto ab = halfPair(float(tile.values[k][lid]), float(tile.values[k + 1][lid]));
+        auto scalePair = tile.valueScales[k][lid / 64] | (tile.valueScales[k + 1][lid / 64] << 16);
+        auto v = __builtin_bit_cast(uint32_t, __builtin_bit_cast(HalfPair, ab) *
+                                                  __builtin_bit_cast(HalfPair, scalePair));
+#pragma unroll
+        for (int h = 0; h < 8; h++)
+          result[h] = dot2(v, tile.probabilities[h][k / 2], result[h]);
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int h = 0; h < 8; h++) {
+      int head = kvHead * 8 + h;
+      r.y[head * 256 + lid] = fp16(result[h] / tile.denominator[h] * sig(r.a[head * 512 + 256 + lid]));
+    }
+    __syncthreads();
+  }
+}
 } // namespace q4

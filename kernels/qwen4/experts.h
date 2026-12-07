@@ -104,19 +104,56 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
       src[v] = Down ? r[p / 8].qm + (p % 8) * 512 : r[p / 8].qx;
   }
 
-#pragma unroll 2
-  for (int k = 0; k < K / 32; k++) {
-    const uint8_t *group = base + k * 1152;
-    int j = col % 64;
-    float s = __half2float(reinterpret_cast<const H *>(group)[j]);
-    uint4 w = reinterpret_cast<const uint4 *>(group + 128)[j];
+  // Schedule four independent G32 loads on the longer gate/up projection.
+  if constexpr (Cached && !Down) {
+    constexpr int Burst = 4;
+    for (int k = 0; k < K / 32; k += Burst) {
+      uint4 packed[Burst];
+      float scales[Burst];
 #pragma unroll
-    for (int v = 0; v < W; v++) {
-      const uint4 *a = reinterpret_cast<const uint4 *>(src[v] + k * 32);
-      uint4 lo = a[0], hi = a[1];
-      int d = dot8nibbles(w.x, lo.x, lo.y, 0) + dot8nibbles(w.y, lo.z, lo.w, 0) +
-              dot8nibbles(w.z, hi.x, hi.y, 0) + dot8nibbles(w.w, hi.z, hi.w, 0);
-      accum[v] = fmaf(s, float(d), accum[v]);
+      for (int g = 0; g < Burst; g++) {
+        const auto *block = base + (k + g) * 1152;
+        packed[g] = reinterpret_cast<const uint4 *>(block + 128)[lane()];
+        scales[g] = __half2float(reinterpret_cast<const H *>(block)[lane()]);
+      }
+#pragma unroll
+      for (int v = 0; v < W; v++) {
+        uint4 a[Burst], b[Burst];
+        int dot[Burst] = {};
+#pragma unroll
+        for (int g = 0; g < Burst; g++) {
+          auto p = reinterpret_cast<const uint4 *>(src[v] + (k + g) * 32);
+          a[g] = p[0];
+          b[g] = p[1];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+          for (int g = 0; g < Burst; g++) {
+            uint32_t wt[] = {packed[g].x, packed[g].y, packed[g].z, packed[g].w};
+            uint32_t act[] = {a[g].x, a[g].y, a[g].z, a[g].w, b[g].x, b[g].y, b[g].z, b[g].w};
+            dot[g] = dot8nibbles(wt[j], act[j * 2], act[j * 2 + 1], dot[g]);
+          }
+#pragma unroll
+        for (int g = 0; g < Burst; g++)
+          accum[v] = fmaf(scales[g], float(dot[g]), accum[v]);
+      }
+    }
+  } else {
+#pragma unroll 2
+    for (int k = 0; k < K / 32; k++) {
+      const uint8_t *group = base + k * 1152;
+      int j = col % 64;
+      float s = __half2float(reinterpret_cast<const H *>(group)[j]);
+      uint4 w = reinterpret_cast<const uint4 *>(group + 128)[j];
+#pragma unroll
+      for (int v = 0; v < W; v++) {
+        const uint4 *a = reinterpret_cast<const uint4 *>(src[v] + k * 32);
+        uint4 lo = a[0], hi = a[1];
+        int d = dot8nibbles(w.x, lo.x, lo.y, 0) + dot8nibbles(w.y, lo.z, lo.w, 0) +
+                dot8nibbles(w.z, hi.x, hi.y, 0) + dot8nibbles(w.w, hi.z, hi.w, 0);
+        accum[v] = fmaf(s, float(d), accum[v]);
+      }
     }
   }
 #pragma unroll
