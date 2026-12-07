@@ -72,3 +72,37 @@ func TestCorrectedLatticeConfidence(t *testing.T) {
 		t.Fatalf("corrected path has confidence %v", conf)
 	}
 }
+
+func TestDraftVocabularyRefresh(t *testing.T) {
+	var v draftVocabulary
+	const promptID = 147000
+	const rareID = 213210
+	v.init([]int32{promptID})
+	if v.panels() != nil {
+		t.Fatal("first proposal needs the full vocabulary")
+	}
+	var l draftLattice
+	l.tokens[0][2] = 181234
+	v.learn(&l)
+	panels := v.panels()
+	if len(panels) == 0 || !slices.IsSorted(panels) {
+		t.Fatal("draft panels must be nonempty and ordered")
+	}
+	for _, id := range []int32{0, promptID, 181234, Vocab - 1} {
+		if !slices.Contains(panels, id/draftPanelSize) {
+			t.Fatalf("draft omitted token %d", id)
+		}
+	}
+	v.observe(rareID)
+	if v.panels() != nil {
+		t.Fatal("target correction outside the list needs a full draft")
+	}
+	for i := 0; i < 7; i++ {
+		if !slices.Contains(v.panels(), int32(rareID/draftPanelSize)) {
+			t.Fatal("new target panel disappeared")
+		}
+	}
+	if v.panels() != nil {
+		t.Fatal("periodic full draft did not run")
+	}
+}

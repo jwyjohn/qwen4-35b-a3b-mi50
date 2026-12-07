@@ -21,8 +21,11 @@ struct DraftRun {
   const H *emb;
   float *logits;
   int *ids;
-  int start, count, anchor;
+  int start, count, anchor, vocabPanels;
 };
+constexpr int draftPanelSize = 512;
+constexpr int draftPanelOffset = 80 + 4 * 7 * 16;
+static_assert(Vocab % draftPanelSize == 0 && draftPanelOffset + Vocab / draftPanelSize <= 1024);
 // Record a compact numeric trace for diagnosing an invalid proposal.
 __device__ void draft_probe(DraftRun &a, float *v, int n, int stage) {
   if (wave() != 0 || !a.ids[16])
@@ -317,7 +320,7 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
 // workgroup merge preserves the token-ID tie break over the whole vocabulary.
 template <int Local>
 __device__ void top_sixteen(const float *scores, const float *tokens, int start, int count, float *values,
-                            float *ids) {
+                            float *ids, const int *panels = nullptr) {
   auto ws = reinterpret_cast<float *>(workgroup_scratch());
   auto wi = reinterpret_cast<int *>(ws + 4);
   float local[Local];
@@ -362,7 +365,7 @@ __device__ void top_sixteen(const float *scores, const float *tokens, int start,
     winner = min(winner, __shfl_xor(winner, 1));
     if (!threadIdx.x) {
       values[j] = best;
-      ids[j] = float(winner);
+      ids[j] = float(panels ? panels[winner / draftPanelSize] * draftPanelSize + winner % draftPanelSize : winner);
     }
     if (id == winner)
       ptr++;
@@ -371,10 +374,12 @@ __device__ void top_sixteen(const float *scores, const float *tokens, int start,
 }
 __device__ void candidates(DraftRun &a, uint32_t &epoch) {
   constexpr int stripes = 32;
+  int scored = a.vocabPanels ? a.vocabPanels * draftPanelSize : Vocab;
+  const int *panels = a.vocabPanels ? a.ids + draftPanelOffset : nullptr;
   for (int job = blockIdx.x; job < (a.count - 1) * stripes; job += gridDim.x) {
-    int t = job / stripes, p = job % stripes, first = Vocab * p / stripes, end = Vocab * (p + 1) / stripes;
+    int t = job / stripes, p = job % stripes, first = scored * p / stripes, end = scored * (p + 1) / stripes;
     Row &r = a.r[t + 1];
-    top_sixteen<16>(a.logits + t * Vocab, nullptr, first, end - first, r.gu + 16 * p, r.expert + 16 * p);
+    top_sixteen<16>(a.logits + t * Vocab, nullptr, first, end - first, r.gu + 16 * p, r.expert + 16 * p, panels);
   }
   sync(a.flags, epoch);
   for (int t = blockIdx.x + 1; t < a.count; t += gridDim.x) {
@@ -407,7 +412,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRu
   sync(a.flags, e);
   pack_input(a.r[1].x, a.r[1].panelInput, D, a.count - 1, a.flags, e);
   linear_panel<D, 256>(a.model->project, a.r[1].panelInput, a.r[1].lo, a.count - 1);
-  head(a.model->head, a.r + 1, a.count - 1, a.logits, nullptr, a.flags, e);
+  if (a.vocabPanels)
+    head_rows<7, false, true>(a.model->head, a.r + 1, a.count - 1, a.logits, nullptr, a.flags, e,
+                              a.ids + draftPanelOffset, a.vocabPanels * draftPanelSize);
+  else
+    head(a.model->head, a.r + 1, a.count - 1, a.logits, nullptr, a.flags, e);
   sync(a.flags, e);
   draft_probe(a, a.r[1].x, D, 6);
   draft_probe(a, a.logits, Vocab, 7);

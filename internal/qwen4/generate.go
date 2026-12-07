@@ -18,7 +18,7 @@ import (
 
 type draftArgs struct {
 	Model, Rows, Barrier, KV, Scales, Embedding, Logits, IDs uint64
-	Start, Count, Anchor                                     int32
+	Start, Count, Anchor, VocabPanels                        int32
 }
 
 func (e *Engine) initDraft() error {
@@ -81,7 +81,7 @@ func (e *Engine) install(start, from, count int) error {
 	a.Rows += uint64(from) * e.shape[0]
 	return dispatch(e.GPU, e.contextKV, e.draftGroups, &a)
 }
-func (e *Engine) draft(anchor int32) ([]int32, error) {
+func (e *Engine) draft(anchor int32, panels []int32) ([]int32, error) {
 	// Only the anchor has a different embedding. Seven mask slots share one disk read.
 	buf := e.emb.Bytes()
 	for i, id := range []int32{anchor, 248077} {
@@ -96,6 +96,10 @@ func (e *Engine) draft(anchor int32) ([]int32, error) {
 	a.Start = int32(e.Position)
 	a.Count = 8
 	a.Anchor = anchor
+	a.VocabPanels = int32(len(panels))
+	// The GPU writes four 7-by-16 lattice arrays after its 80-word header.
+	const panelOffset = 80 + 4*7*16
+	copy(unsafe.Slice((*int32)(e.candidates.Ptr()), 1024)[panelOffset:], panels)
 	if err := dispatch(e.GPU, e.propose, e.draftGroups, &a); err != nil {
 		return nil, err
 	}
@@ -367,11 +371,18 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 	if err != nil {
 		return nil, err
 	}
+	var vocab draftVocabulary
+	if spec {
+		vocab.init(req.Prompt)
+	}
 	deliver := func(st model.Step) bool {
 		if res.Output >= req.MinTokens && !req.IgnoreEOS && (st.Token == 248044 || st.Token == 248046 || req.StopTokens[st.Token]) {
 			res.Stopped = true
 			res.StopToken = st.Token
 			return false
+		}
+		if spec {
+			vocab.observe(st.Token)
 		}
 		res.Output++
 		return emit(st) && res.Output < req.MaxTokens
@@ -388,6 +399,7 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 		stageStart := time.Now()
 		ids := []int32{anchor}
 		fresh := false
+		draftRows := 0
 		var confidence [7]float32
 		if spec && req.MaxTokens-res.Output > 1 {
 			var path []int32
@@ -397,9 +409,15 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			if len(path) != 0 {
 				res.DraftLatticeHits++
 			} else {
-				path, err = e.draft(anchor)
+				panels := vocab.panels()
+				path, err = e.draft(anchor, panels)
 				if err != nil {
 					return nil, err
+				}
+				draftRows = len(panels) * draftPanelSize
+				if draftRows == 0 {
+					draftRows = Vocab
+					vocab.learn(lattice)
 				}
 				if e.routeWriter != nil {
 					if err = e.routeWriter.Encode(struct {
@@ -459,7 +477,8 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 				Event                                             string
 				Position, VerifiedInputs, AdmittedInputs, Emitted int
 				FreshDraft                                        bool
-			}{"round", start, len(ids), acceptedInputs, res.Output, fresh}); err != nil {
+				DraftVocabRows                                    int `json:",omitempty"`
+			}{"round", start, len(ids), acceptedInputs, res.Output, fresh, draftRows}); err != nil {
 				return nil, err
 			}
 		}

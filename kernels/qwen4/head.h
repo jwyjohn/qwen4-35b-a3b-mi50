@@ -3,9 +3,9 @@
 namespace q4 {
 // Read the shared vocabulary matrix once for a target or draft block. Four
 // vocabulary rows share one wave. The greedy path reduces the scores in VRAM.
-template <int Width, bool Greedy>
+template <int Width, bool Greedy, bool Listed = false>
 __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f,
-                          uint32_t &e) {
+                          uint32_t &e, const int *panels = nullptr, int scored = Vocab) {
   verifier_rows(rows);
   constexpr int cols = 4;
   const uint4 *x[Width];
@@ -30,8 +30,9 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
     best[t] = -INFINITY;
     ids[t] = Vocab;
   }
-  for (int group = wave(); group < Vocab / cols; group += waves()) {
-    int id = group * cols + lane() % cols;
+  for (int group = wave(); group < (Listed ? scored : Vocab) / cols; group += waves()) {
+    int slot = group * cols + lane() % cols;
+    int id = Listed ? panels[slot / 512] * 512 + slot % 512 : slot;
     const uint4 *weights = fp16_panel(w, id, D, 2);
     float acc[Width] = {};
     constexpr int stripes = 64 / cols, burst = 4;
@@ -64,7 +65,7 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
             ids[t] = id;
           }
         } else if (t < rows)
-          logits[t * Vocab + id] = v;
+          logits[t * Vocab + slot] = v;
       }
     }
   }

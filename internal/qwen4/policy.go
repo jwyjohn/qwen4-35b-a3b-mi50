@@ -78,3 +78,60 @@ func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime ti
 	}
 	return best
 }
+
+// The draft reads contiguous 512-token panels of the shared output head.
+// A target correction in a new panel requests another full-vocabulary draft.
+const draftPanelSize = 512
+const draftPanels = Vocab / draftPanelSize
+
+type draftVocabulary struct {
+	prompt         [draftPanels]bool
+	expires        [draftPanels]int
+	list           [draftPanels]int32
+	calls, refresh int
+}
+
+func (v *draftVocabulary) init(prompt []int32) {
+	for i := range 32 {
+		v.prompt[i] = true
+	}
+	v.prompt[draftPanels-1] = true // Chat controls and stop tokens.
+	for _, token := range prompt {
+		v.prompt[token/draftPanelSize] = true
+	}
+}
+
+func (v *draftVocabulary) observe(token int32) {
+	panel := token / draftPanelSize
+	if !v.prompt[panel] && v.expires[panel] <= v.calls {
+		v.refresh = v.calls
+	}
+	v.expires[panel] = v.calls + 16
+}
+
+func (v *draftVocabulary) panels() []int32 {
+	v.calls++
+	n := 0
+	for i := range v.prompt {
+		if v.prompt[i] || v.expires[i] >= v.calls {
+			v.list[n] = int32(i)
+			n++
+		}
+	}
+	if v.calls >= v.refresh || n*5 >= draftPanels*4 {
+		v.refresh = v.calls + 8
+		return nil
+	}
+	return v.list[:n]
+}
+
+func (v *draftVocabulary) learn(lattice *draftLattice) {
+	for _, row := range lattice.tokens {
+		for _, token := range row {
+			if token >= 0 && token < Vocab {
+				panel := token / draftPanelSize
+				v.expires[panel] = max(v.expires[panel], v.calls+8)
+			}
+		}
+	}
+}

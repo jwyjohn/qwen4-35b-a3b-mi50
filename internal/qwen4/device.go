@@ -163,8 +163,11 @@ func (g *GPU) VerifierBarrier() string {
 
 func (g *GPU) Close() error        { return g.q.Destroy() }
 func (g *GPU) Geometry() [6]uint64 { return g.shape }
-func dispatch[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) error {
+func enqueue[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) {
 	g.q.Submit(&kfd.Dispatch{Kernel: k, Grid: [3]uint32{groups * 256, 1, 1}, Block: [3]uint16{256, 1, 1}, Args: unsafe.Pointer(arg), ArgSize: unsafe.Sizeof(*arg), Acquire: kfd.ScopeSystem, Release: kfd.ScopeSystem})
+}
+func dispatch[T any](g *GPU, k *kfd.Kernel, groups uint32, arg *T) error {
+	enqueue(g, k, groups, arg)
 	g.done.Reset()
 	g.q.SubmitBarrier(g.done, kfd.ScopeSystem)
 	return g.q.Wait(g.done, 10*time.Minute)
@@ -627,15 +630,13 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom
 // Keep the three GDN layers, projections, MoE, and residuals in one span.
 // Hand off only the selected KV reads to the independent sparse-attention grid.
 func (e *Engine) prefillSpans(arg runArgs) error {
+	// Submit copies each argument block and orders GPU writes before the next
+	// dispatch. The host consumes the tile only after the final span.
 	for layer := int32(3); layer < 40; layer += 4 {
 		arg.End = layer + 1
-		if err := dispatch(e.GPU, e.prefillSpan, e.targetGroups, &arg); err != nil {
-			return err
-		}
+		enqueue(e.GPU, e.prefillSpan, e.targetGroups, &arg)
 		arg.First = layer
-		if err := dispatch(e.GPU, e.sparsePrefill, min(uint32(arg.Count)*2, e.groups*32), &arg); err != nil {
-			return err
-		}
+		enqueue(e.GPU, e.sparsePrefill, min(uint32(arg.Count)*2, e.groups*32), &arg)
 	}
 	return dispatch(e.GPU, e.prefillSpan, e.targetGroups, &arg)
 }
