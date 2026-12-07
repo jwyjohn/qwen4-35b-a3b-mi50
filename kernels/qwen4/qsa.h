@@ -171,11 +171,32 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   }
   mark_stage(run, layer, 1);
   // Reuse the score buffer across windows. Each row keeps its selected keys.
-  for (int offset = 0; offset < n; offset += 256) {
+#ifdef QWEN4_VERIFY_ROWS
+  constexpr int slots = 256;
+#else
+  int slots = 256, stride = run.scoreStride;
+  if (n >= 1024 && n % 256 == 0 && run.start >= 32768) {
+    // A long GDN tile has room for more index queries. Keep each score row
+    // aligned and fill complete waves of 120 selection workgroups.
+    int columns = ((run.start + n) / 4 + 127) / 128 * 128;
+    int capacity = 256 * run.scoreStride / columns;
+    if (capacity >= 960) {
+      int width = min(1920, capacity / 960 * 960), tail = n % width;
+      if (n <= width || tail == 0 || tail >= 256) {
+        slots = width;
+        stride = columns;
+      }
+    }
+  }
+#endif
+  for (int offset = 0; offset < n; offset += slots) {
     Run window = run;
     window.r += offset;
     window.start += offset;
-    window.count = min(256, n - offset);
+    window.count = min(slots, n - offset);
+#ifndef QWEN4_VERIFY_ROWS
+    window.scoreStride = stride;
+#endif
     window.selected += offset * 512;
     int groups = (window.start + window.count) / 4;
     if (groups <= 512)
