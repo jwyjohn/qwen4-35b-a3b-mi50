@@ -3,8 +3,10 @@ package qwen4
 import (
 	"os"
 	"testing"
+	"unsafe"
 
 	"inkling-2-mini/internal/model"
+	"inkling-2-mini/internal/sample"
 )
 
 // The verifier must produce each serial row even when later rows are rejected.
@@ -30,10 +32,11 @@ func TestVerifierLogits(t *testing.T) {
 		}
 		serial = append(serial, append([]float32(nil), e.logits(0)...))
 	}
-	for width := 2; width <= len(ids); width++ {
+	for width := 1; width <= len(ids); width++ {
 		if hit, err := e.restorePrompt(&req, true); err != nil || hit != len(req.Prompt) {
 			t.Fatalf("restore prefix for width %d: hit=%d err=%v", width, hit, err)
 		}
+		e.deviceGreedy = false
 		if err := e.target(ids[:width], width, false, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -42,6 +45,18 @@ func TestVerifierLogits(t *testing.T) {
 				if value != serial[i][token] {
 					t.Fatalf("width %d row %d token %d: got %g, serial %g", width, i, token, value, serial[i][token])
 				}
+			}
+		}
+		if _, err := e.restorePrompt(&req, true); err != nil {
+			t.Fatal(err)
+		}
+		e.deviceGreedy = true
+		if err := e.target(ids[:width], width, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		for row, id := range unsafe.Slice((*int32)(e.winners.Ptr()), width) {
+			if want := sample.Argmax(serial[row]); id != want {
+				t.Fatalf("width %d row %d: greedy ID %d, serial argmax %d", width, row, id, want)
 			}
 		}
 	}

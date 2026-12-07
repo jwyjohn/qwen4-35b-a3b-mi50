@@ -40,23 +40,23 @@ func TestVerificationWidthUsesAdmittedEdges(t *testing.T) {
 	for i := range confidence {
 		confidence[i] = 0.99
 	}
-	if n := p.width(confidence, 8, 5*time.Millisecond); n != 8 {
+	if n := p.width(confidence, 8, 5*time.Millisecond, true); n != 8 {
 		t.Fatalf("high acceptance chose %d rows", n)
 	}
 	for range 32 {
-		p.observeEdge(0.99, false)
+		p.observeEdge(0.99, false, true, 0)
 	}
-	if n := p.width(confidence, 8, 5*time.Millisecond); n != 4 {
+	if n := p.width(confidence, 8, 5*time.Millisecond, true); n != 4 {
 		t.Fatalf("rejected edges chose %d rows", n)
 	}
 	// A faster two-row path wins once additional proposals have low admission.
 	for range 24 {
 		p.observeCost(2, 20*time.Millisecond)
 	}
-	if n := p.width(confidence, 8, time.Millisecond); n != 2 {
+	if n := p.width(confidence, 8, time.Millisecond, true); n != 2 {
 		t.Fatalf("low admission chose %d rows", n)
 	}
-	if n := p.width(confidence, 2, 0); n != 2 {
+	if n := p.width(confidence, 2, 0, true); n != 2 {
 		t.Fatalf("tail grew to %d rows", n)
 	}
 }

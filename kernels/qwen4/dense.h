@@ -149,9 +149,13 @@ __device__ __forceinline__ float scaled_half(float value, float scale) {
 }
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
-template <int Width, int Columns, bool Listed = false>
+template <int Width, int Columns, bool Listed = false, bool Greedy = false>
 __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, int k, int m, int n, int stride,
                                             const int *selected = nullptr) {
+  // A verifier block has up to eight rows. One lane tracks one vocabulary column per row.
+  static_assert(!Greedy || (Columns == 32 && Width <= 8 && !Listed));
+  float best = -INFINITY;
+  int winner = Vocab;
   constexpr int Parts = 256 / Columns;
   const int groups = k / 32, tiles = m / Columns;
   int lid = threadIdx.x, part = lid / Columns, ch = lid % Columns;
@@ -197,13 +201,34 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
         float sum = (partial[0][t][col] + partial[1][t][col]) + (partial[2][t][col] + partial[3][t][col]);
         float scale = r[t0 + t].denseScale / 16.f;
         int output = job % tiles * Columns + col;
-        if (stride)
+        if constexpr (Greedy) {
+          float value = sum * scale;
+          if (value > best) {
+            best = value;
+            winner = output;
+          }
+        } else if (stride)
           out[(t0 + t) * stride + output] = sum * scale;
         else
           row(out, t0 + t)[output] = scaled_half(sum, scale);
       }
     }
     __syncthreads();
+  }
+  if constexpr (Greedy) {
+    for (int shift = Columns / 2; shift; shift /= 2) {
+      float other = __shfl_down(best, shift, Columns);
+      int id = __shfl_down(winner, shift, Columns);
+      if (other > best || (other == best && id < winner)) {
+        best = other;
+        winner = id;
+      }
+    }
+    int t = lid / Columns;
+    if (lid % Columns == 0 && t < n) {
+      r[t].a[blockIdx.x] = best;
+      r[t].b[blockIdx.x] = float(winner);
+    }
   }
 }
 template <int Width>
@@ -336,8 +361,9 @@ __device__ __noinline__ void dense_long(const uint8_t *w, Row *r, float *out, in
     dense_tile<Rows, Cols>(w, r + t, row(out, t), k, min(Rows, n - t), job % panels);
   }
 }
-__device__ void dense_project(const H *w, Row *r, float *out, int k, int m, int n, int stride = 0) {
-  const uint8_t *weights = dense_bytes(w);
+__device__ void dense_project(const H *w, Row *r, float *out, int k, int m, int n, int stride = 0,
+                             int firstPanel = 0) {
+  const uint8_t *weights = dense_bytes(w) + size_t(firstPanel) * (k / 32) * 1152;
   if (m < 64)
     dense_narrow(weights, r, out, k, m, n);
   else if (n >= 16 && !stride) {

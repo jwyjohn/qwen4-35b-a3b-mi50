@@ -1,6 +1,27 @@
 #pragma once
 #include "dense.h"
 namespace q4 {
+// Reduce the winners from the vocabulary partitions. Token ID breaks ties.
+__device__ void reduce_head_winners(Row *r, int rows, int partitions, int *winners) {
+  for (int t = wave(); t < rows; t += waves()) {
+    float v = -INFINITY;
+    int id = Vocab;
+    for (int k = lane(); k < partitions; k += 64) {
+      float score = r[t].a[k];
+      int token = int(r[t].b[k]);
+      if (score > v || (score == v && token < id)) {
+        v = score;
+        id = token;
+      }
+    }
+    if (v != maxval(v))
+      id = Vocab;
+    for (int k = 32; k; k /= 2)
+      id = min(id, __shfl_down(id, k));
+    if (!lane())
+      winners[t] = id;
+  }
+}
 // Read the shared vocabulary matrix once for a target or draft block. Four
 // vocabulary rows share one wave. The greedy path reduces the scores in VRAM.
 template <int Width, bool Greedy, bool Listed = false>
@@ -88,24 +109,7 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
       }
     }
     sync(f, e);
-    for (int t = wave(); t < rows; t += waves()) {
-      float v = -INFINITY;
-      int id = Vocab;
-      for (int k = lane(); k < waves(); k += 64) {
-        float score = r[t].a[k];
-        int token = int(r[t].b[k]);
-        if (score > v || (score == v && token < id)) {
-          v = score;
-          id = token;
-        }
-      }
-      if (v != maxval(v))
-        id = Vocab;
-      for (int k = 32; k; k /= 2)
-        id = min(id, __shfl_down(id, k));
-      if (!lane())
-        winners[t] = id;
-    }
+    reduce_head_winners(r, rows, waves(), winners);
   }
 }
 template <int Width>
@@ -120,49 +124,18 @@ __device__ void head_dispatch(const H *w, Row *r, int n, float *logits, int *win
 __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f, uint32_t &e) {
   if (dense_w4(w)) {
     prepare_dense<D>(r, r->panelInput, n, f, e);
-    dense_project(w, r, logits, D, Vocab, n, Vocab);
     if (winners) {
+      const auto *weights = dense_bytes(w);
+      if (n == 1)
+        dense_short<1, 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
+      else if (n <= 4)
+        dense_short<verifier_width(4), 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
+      else
+        dense_short<verifier_width(8), 32, false, true>(weights, r, logits, D, Vocab, n, Vocab);
       sync(f, e);
-      // One wave per row reduces the block winners after a parallel scan.
-      for (int t = 0; t < n; t++) {
-        float best = -INFINITY;
-        int id = Vocab;
-        for (int k = tid(); k < Vocab; k += nt()) {
-          float score = logits[t * Vocab + k];
-          if (score > best) {
-            best = score;
-            id = k;
-          }
-        }
-        float v = maxval(best);
-        if (best != v)
-          id = Vocab;
-        for (int j = 32; j; j /= 2)
-          id = min(id, __shfl_down(id, j));
-        if (!lane()) {
-          r[t].a[wave()] = v;
-          r[t].b[wave()] = float(id);
-        }
-      }
-      sync(f, e);
-      for (int t = wave(); t < n; t += waves()) {
-        float best = -INFINITY;
-        int id = Vocab;
-        for (int k = lane(); k < waves(); k += 64) {
-          float v = r[t].a[k];
-          int idx = int(r[t].b[k]);
-          if (v > best || (v == best && idx < id)) {
-            best = v;
-            id = idx;
-          }
-        }
-        if (best != maxval(best))
-          id = Vocab;
-        for (int j = 32; j; j /= 2)
-          id = min(id, __shfl_down(id, j));
-        if (!lane())
-          winners[t] = id;
-      }
+      reduce_head_winners(r, n, gridDim.x, winners);
+    } else {
+      dense_project(w, r, logits, D, Vocab, n, Vocab);
     }
     return;
   }

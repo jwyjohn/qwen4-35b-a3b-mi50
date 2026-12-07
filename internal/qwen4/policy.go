@@ -5,14 +5,17 @@ import (
 	"time"
 )
 
+type edgeCounts struct{ matches, trials int }
+
 // Measure each verification width within the request. Start with two, four and eight rows.
 // Estimate the number of admitted target outputs from observed draft edges.
 type verificationPolicy struct {
-	draftCost    time.Duration
-	draftSamples int
-	cost         [9]time.Duration
-	samples      [9]int
-	bins         [8]struct{ matches, trials int }
+	draftCost                      time.Duration
+	draftSamples                   int
+	cost                           [9]time.Duration
+	samples                        [9]int
+	bins                           [8]edgeCounts
+	freshFirst, reusedFirst, later [8]edgeCounts
 }
 
 func (l *draftLattice) pathConfidence(offset int, ids []int32) (out [7]float32) {
@@ -30,11 +33,25 @@ func (l *draftLattice) pathConfidence(offset int, ids []int32) (out [7]float32) 
 
 func confidenceBin(v float32) int { return min(7, max(0, int(v*8))) }
 
-func (p *verificationPolicy) observeEdge(confidence float32, match bool) {
-	bin := &p.bins[confidenceBin(confidence)]
-	bin.trials++
+// The first edge of a reused lattice follows a target correction or a truncated block.
+func (p *verificationPolicy) edgeBin(bin int, fresh bool, depth int) *edgeCounts {
+	if depth > 0 {
+		return &p.later[bin]
+	}
+	if fresh {
+		return &p.freshFirst[bin]
+	}
+	return &p.reusedFirst[bin]
+}
+
+func (p *verificationPolicy) observeEdge(confidence float32, match bool, fresh bool, depth int) {
+	bin := confidenceBin(confidence)
+	global, local := &p.bins[bin], p.edgeBin(bin, fresh, depth)
+	global.trials++
+	local.trials++
 	if match {
-		bin.matches++
+		global.matches++
+		local.matches++
 	}
 }
 
@@ -43,7 +60,7 @@ func (p *verificationPolicy) observeCost(rows int, elapsed time.Duration) {
 	p.cost[rows] += (elapsed - p.cost[rows]) / time.Duration(min(24, p.samples[rows]))
 }
 
-func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime time.Duration) int {
+func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime time.Duration, fresh bool) int {
 	// A fresh lattice can serve multiple rounds. Charge each width the
 	// recent average for both new proposals and reused paths.
 	p.draftSamples++
@@ -61,8 +78,12 @@ func (p *verificationPolicy) width(confidence [7]float32, rows int, draftTime ti
 	admitted[1] = 1
 	survival := 1.
 	for i, c := range confidence[:rows-1] {
-		b := p.bins[confidenceBin(c)]
-		survival *= (4*float64(c) + float64(b.matches)) / (4 + float64(b.trials))
+		bin := confidenceBin(c)
+		b := p.bins[bin]
+		global := (4*float64(c) + float64(b.matches)) / (4 + float64(b.trials))
+		// Eight observations at the pooled rate stabilize rare edge types.
+		local := p.edgeBin(bin, fresh, i)
+		survival *= (8*global + float64(local.matches)) / (8 + float64(local.trials))
 		admitted[i+2] = admitted[i+1] + survival
 	}
 	// Interpolate between measured widths until a new width has its own timing.

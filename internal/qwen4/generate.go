@@ -459,7 +459,7 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			}
 			ids = path[:min(len(path), req.MaxTokens-res.Output)]
 			confidence = lattice.pathConfidence(start-latticeStart, ids)
-			ids = ids[:policy.width(confidence, len(ids), time.Since(stageStart))]
+			ids = ids[:policy.width(confidence, len(ids), time.Since(stageStart), fresh)]
 			res.Rounds++
 			res.Verified += len(ids) - 1
 		} else {
@@ -490,7 +490,7 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			acceptedInputs = j + 1
 			match := j+1 < len(ids) && st.Token == ids[j+1]
 			if spec && j+1 < len(ids) {
-				policy.observeEdge(confidence[j], match)
+				policy.observeEdge(confidence[j], match, fresh, j)
 			}
 			if match {
 				res.Accepted++

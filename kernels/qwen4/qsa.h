@@ -94,6 +94,7 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   Row *r = run.r;
   auto f = run.barrier;
   QCache cache = run.cache->q[layer / 4];
+  const bool select = !cacheOnly && (run.start + n) / 4 > 512;
   if (dense_w4(l.w[AQ]))
     prepare_dense<D>(r, r->panelInput, n, f, epoch);
   if (!cacheOnly)
@@ -103,7 +104,12 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   } else {
     target_projection<D, 512>(l.w[AK], r, r->panelInput, r->b, n);
     target_projection<D, 512>(l.w[AV], r, r->panelInput, r->c, n);
-    target_projection<D, 640>(l.w[IDX], r, r->panelInput, r->idx, n);
+    if (!select && dense_w4(l.w[IDX])) {
+      // The last 128 channels form the compressed key for future queries.
+      dense_project(l.w[IDX], r, r->idx + 512, D, 128, n, 0, 512 / 64);
+    } else {
+      target_projection<D, 640>(l.w[IDX], r, r->panelInput, r->idx, n);
+    }
   }
   sync(f, epoch);
   mark_stage(run, layer, 0);
@@ -121,7 +127,7 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
     norm_head(k, l.w[AKN], 256);
     rope(k, 64, run.start + t);
   }
-  if (!cacheOnly) {
+  if (select) {
     for (int i = wave(); i < n * 4; i += waves()) {
       float *q = r[i / 4].idx + (i % 4) * 128;
       norm_head(q, l.w[IQN], 128);
