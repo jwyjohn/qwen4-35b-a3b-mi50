@@ -230,6 +230,16 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
     }
   }
 #endif
+#ifdef QWEN4_VERIFY_ROWS
+  constexpr bool packedKeys = false;
+#else
+  int lastGroups = (run.start + n) / 4;
+  bool packedKeys = run.start >= 131072 && n >= 1024 && (lastGroups + 127) / 128 <= n * 2;
+  if (packedKeys) {
+    pack_index_keys(r, cache.index, lastGroups);
+    sync(f, epoch);
+  }
+#endif
   for (int offset = 0; offset < n; offset += slots) {
     Run window = run;
     window.r += offset;
@@ -242,7 +252,9 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
     int groups = (window.start + window.count) / 4;
     if (groups <= 512)
       continue;
-    if (window.count >= 128 && groups >= 8192)
+    if (packedKeys && window.count >= 128)
+      tiled_index_scores<32, 128, 64, true>(window, cache.index, groups, r);
+    else if (window.count >= 128 && groups >= 8192)
       tiled_index_scores<32, 128, 64>(window, cache.index, groups);
     else if (window.count >= 16)
       tiled_index_scores<16, 64, 32>(window, cache.index, groups);

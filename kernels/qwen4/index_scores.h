@@ -1,10 +1,34 @@
 #pragma once
 #include "panels.h"
 namespace q4 {
+// The expert workspace is idle while QSA scores its compressed keys.
+// Each 32 KiB panel stores 128 keys as 64 planes of FP16 pairs.
+__device__ uint32_t *index_key_panel(Row *rows, int panel) {
+  constexpr int words = 128 * 64;
+  static_assert(sizeof(Row::expert) == 2 * words * sizeof(uint32_t));
+  return reinterpret_cast<uint32_t *>(rows[panel / 2].expert) + (panel % 2) * words;
+}
+__device__ __noinline__ void pack_index_keys(Row *rows, const H *keys, int count) {
+  auto tile = reinterpret_cast<uint32_t (*)[33]>(workgroup_scratch());
+  int x = threadIdx.x % 32, y = threadIdx.x / 32;
+  for (int job = blockIdx.x; job < ((count + 127) / 128) * 8; job += gridDim.x) {
+    int panel = job / 8, channel = (job % 2) * 32, first = (job / 2 % 4) * 32;
+    for (int i = y; i < 32; i += 8) {
+      int key = panel * 128 + first + i;
+      tile[i][x] = key < count ? reinterpret_cast<const uint32_t *>(keys)[size_t(key) * 64 + channel + x] : 0;
+    }
+    __syncthreads();
+    auto dst = index_key_panel(rows, panel);
+    for (int i = y; i < 32; i += 8)
+      dst[(channel + i) * 128 + first + x] = tile[x][i];
+    __syncthreads();
+  }
+}
+
 // Four query heads share the same compressed keys. Each lane accumulates
 // a rectangle of scores in registers before applying the per-head ReLU.
-template <int Queries, int Keys, int Depth>
-__device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int groups) {
+template <int Queries, int Keys, int Depth, bool PackedKeys = false>
+__device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int groups, Row *panels = nullptr) {
   constexpr int qr = Queries / 16, kc = Keys / 16;
   static_assert((Depth / 2) * (4 * Queries + Keys) * sizeof(uint32_t) <= 32768);
   auto kt = reinterpret_cast<uint32_t (*)[Keys]>(workgroup_scratch());
@@ -17,16 +41,26 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
       continue;
     float acc[qr][4][kc] = {};
     for (int k0 = 0; k0 < 128; k0 += Depth) {
+      if constexpr (PackedKeys) {
+        static_assert(Keys == 128);
+        using Global4 = const uint32_t __attribute__((ext_vector_type(4), address_space(1)));
+        auto block = index_key_panel(panels, g0 / Keys) + (k0 / 2) * Keys;
+        auto src = reinterpret_cast<Global4 *>(uintptr_t(block));
 #pragma unroll
-      for (int i = lid; i < (Depth / 8) * Keys; i += 256) {
-        int b = i / (Depth / 8), k = (i % (Depth / 8)) * 4;
-        uint4 v = g0 + b < groups
-                      ? reinterpret_cast<const uint4 *>(keys + size_t(g0 + b) * 128 + k0)[i % (Depth / 8)]
-                      : make_uint4(0, 0, 0, 0);
-        kt[k][b] = v.x;
-        kt[k + 1][b] = v.y;
-        kt[k + 2][b] = v.z;
-        kt[k + 3][b] = v.w;
+        for (int v = lid; v < (Depth / 2) * (Keys / 4); v += 256)
+          reinterpret_cast<uint4 *>(kt)[v] = __builtin_bit_cast(uint4, src[v]);
+      } else {
+#pragma unroll
+        for (int i = lid; i < (Depth / 8) * Keys; i += 256) {
+          int b = i / (Depth / 8), k = (i % (Depth / 8)) * 4;
+          uint4 v = g0 + b < groups
+                        ? reinterpret_cast<const uint4 *>(keys + size_t(g0 + b) * 128 + k0)[i % (Depth / 8)]
+                        : make_uint4(0, 0, 0, 0);
+          kt[k][b] = v.x;
+          kt[k + 1][b] = v.y;
+          kt[k + 2][b] = v.z;
+          kt[k + 3][b] = v.w;
+        }
       }
 #pragma unroll
       for (int i = lid; i < Queries * 4 * (Depth / 8); i += 256) {
