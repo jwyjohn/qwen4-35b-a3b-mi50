@@ -325,7 +325,7 @@ __device__ __noinline__ void project_w4_input(const Layer &layer, Run &run) {
 template <int Rows, int Cols>
 __device__ __forceinline__ void dense_tile(const uint8_t *w, Row *r, float *out, int k, int used, int panel) {
   int col = panel * Cols;
-  w4_tile<Rows, Cols>(w + size_t(col / 64) * (k / 32) * 1152, k, DenseOperands{r, out + col}, used);
+  w4_tile<Rows, Cols, false, Rows == 64>(w + size_t(col / 64) * (k / 32) * 1152, k, DenseOperands{r, out + col}, used);
 }
 
 // The residual up projection produces four control values per feature.
@@ -355,7 +355,7 @@ __device__ __noinline__ void w4_control_mix(const H *weights, Row *rows, int n) 
   constexpr int tileRows = 64, tileFeatures = 32, panels = D / tileFeatures;
   for (int job = blockIdx.x; job < ((n + tileRows - 1) / tileRows) * panels; job += gridDim.x) {
     int t = job / panels * tileRows, first = (job % panels) * tileFeatures;
-    w4_tile<tileRows, 128, true>(dense_bytes(weights), 256, ControlMixOperands{rows + t, first}, min(tileRows, n - t));
+    w4_tile<tileRows, 128, true, true>(dense_bytes(weights), 256, ControlMixOperands{rows + t, first}, min(tileRows, n - t));
   }
 }
 
@@ -363,9 +363,14 @@ template <int Cols>
 __device__ __noinline__ void dense_long(const uint8_t *w, Row *r, float *out, int k, int m, int n) {
   constexpr int Rows = 64;
   const int panels = m / Cols;
-  for (int job = blockIdx.x; job < ((n + Rows - 1) / Rows) * panels; job += gridDim.x) {
-    int t = job / panels * Rows;
-    dense_tile<Rows, Cols>(w, r + t, row(out, t), k, min(Rows, n - t), job % panels);
+  constexpr int group = 4;
+  int rowTiles = (n + Rows - 1) / Rows;
+  for (int job = blockIdx.x; job < rowTiles * panels; job += gridDim.x) {
+    int first = job / (group * panels) * group;
+    int local = job % (group * panels);
+    int active = min(group, rowTiles - first);
+    int t = (first + local % active) * Rows;
+    dense_tile<Rows, Cols>(w, r + t, row(out, t), k, min(Rows, n - t), local / active);
   }
 }
 __device__ void dense_project(const H *w, Row *r, float *out, int k, int m, int n, int stride = 0,

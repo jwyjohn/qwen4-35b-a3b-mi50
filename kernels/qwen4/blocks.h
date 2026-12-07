@@ -484,8 +484,8 @@ __device__ __noinline__ bool shared_verifier_product(const Layer &l, Row *r) {
         int a = 0, b = 0;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-          a = dot8nibbles(gc[j], act[2 * j], act[2 * j + 1], a);
-          b = dot8nibbles(uc[j], act[2 * j], act[2 * j + 1], b);
+          a = dot8nibbles(gc[j], act[2 * j], act[2 * j + 1], a, j == 0);
+          b = dot8nibbles(uc[j], act[2 * j], act[2 * j + 1], b, j == 0);
         }
         float pg = fmaf(float(a), gs, 0.f), pu = fmaf(float(b), us, 0.f);
 #pragma unroll

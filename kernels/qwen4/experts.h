@@ -177,10 +177,19 @@ __device__ void expert_fp16(const H *w, Row *r, int expert, const int (&pairs)[W
 }
 } // namespace q4
 namespace q4 {
-__device__ int dot8nibbles(uint32_t w, uint32_t a, uint32_t b, int s) {
+__device__ __forceinline__ int dot8nibbles(uint32_t w, uint32_t a, uint32_t b, int s, bool start) {
   uint32_t low = (w << 4) & 0xf0f0f0f0u, high = w & 0xf0f0f0f0u;
+#if QWEN4_VERIFY_ROWS == 2
+  int first;
+  if (start)
+    asm("v_dot4_i32_i8 %0,%1,%2,0" : "=v"(first) : "v"(low), "v"(a));
+  else
+    asm("v_dot4_i32_i8 %0,%1,%2,%3" : "=v"(first) : "v"(low), "v"(a), "v"(s));
+  asm("v_dot4_i32_i8 %0,%1,%2,%3" : "=v"(s) : "v"(high), "v"(b), "v"(first));
+#else
   asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(s) : "v"(low), "v"(a));
   asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(s) : "v"(high), "v"(b));
+#endif
   return s;
 }
 template <bool Down, int W, bool Cached, bool SingleRoute = false>
@@ -229,7 +238,7 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
           for (int g = 0; g < Burst; g++) {
             uint32_t wt[] = {packed[g].x, packed[g].y, packed[g].z, packed[g].w};
             uint32_t act[] = {a[g].x, a[g].y, a[g].z, a[g].w, b[g].x, b[g].y, b[g].z, b[g].w};
-            dot[g] = dot8nibbles(wt[j], act[j * 2], act[j * 2 + 1], dot[g]);
+            dot[g] = dot8nibbles(wt[j], act[j * 2], act[j * 2 + 1], dot[g], j == 0);
           }
 #pragma unroll
         for (int g = 0; g < Burst; g++)
@@ -247,8 +256,8 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
       for (int v = 0; v < W; v++) {
         const uint4 *a = reinterpret_cast<const uint4 *>(src[v] + k * 32);
         uint4 lo = a[0], hi = a[1];
-        int d = dot8nibbles(w.x, lo.x, lo.y, 0) + dot8nibbles(w.y, lo.z, lo.w, 0) +
-                dot8nibbles(w.z, hi.x, hi.y, 0) + dot8nibbles(w.w, hi.z, hi.w, 0);
+        int d = dot8nibbles(w.x, lo.x, lo.y, 0, true) + dot8nibbles(w.y, lo.z, lo.w, 0, true) +
+                dot8nibbles(w.z, hi.x, hi.y, 0, true) + dot8nibbles(w.w, hi.z, hi.w, 0, true);
         accum[v] = fmaf(s, float(d), accum[v]);
       }
     }
