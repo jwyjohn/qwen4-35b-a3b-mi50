@@ -289,7 +289,7 @@ __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan)
   constexpr int N = Down ? D : 1024, panels = N / (High ? 16 : 64);
   const H *weights = l.w[Down ? DOWN : GATEUP];
 #if QWEN4_VERIFY_ROWS == 2 || QWEN4_VERIFY_ROWS == 3
-  if constexpr (Cached && !High && (!Down || QWEN4_VERIFY_ROWS == 2)) {
+  if constexpr (Cached && !High) {
     constexpr int width = Down ? 512 : D;
     static_assert(panels % NW == 0);
     // All waves in this workgroup consume panels from the same route.

@@ -72,7 +72,12 @@ __device__ Q4_SHORT_NORM void norm_control(Row *rows, const H *weights, int coun
 template <int Width, bool W4 = false>
 __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int count) {
   verifier_rows(count);
-  constexpr int cols = 8, chunks = W4 ? 16 : 32;
+#if QWEN4_VERIFY_ROWS == 3 || QWEN4_VERIFY_ROWS == 4
+  constexpr int cols = W4 ? 16 : 8;
+#else
+  constexpr int cols = 8;
+#endif
+  constexpr int chunks = W4 ? 16 : 32, groupsPerLane = cols / 8;
   int lid = threadIdx.x, ch = lane() % cols, shard = lane() / cols, stream = lid / 64;
   auto inputs = reinterpret_cast<uint4(*)[chunks]>(workgroup_scratch());
   auto gate = reinterpret_cast<float(*)[Width][cols]>(inputs + Width);
@@ -101,12 +106,18 @@ __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int coun
   for (int tile = blockIdx.x; tile < D / cols; tile += gridDim.x) {
     int feature = tile * cols + ch;
     uint4 wt[4];
-    float groupScale;
+    float groupScale[groupsPerLane];
     if constexpr (W4) {
       int c = stream * D + feature;
-      auto panel = dense_bytes(w) + (size_t(c / 64) * 8 + shard) * 1152;
-      wt[0] = reinterpret_cast<const uint4 *>(panel + 128)[c % 64];
-      groupScale = __half2float(reinterpret_cast<const H *>(panel)[c % 64]);
+#pragma unroll
+      for (int g = 0; g < groupsPerLane; g++) {
+        auto panel = dense_bytes(w) + (size_t(c / 64) * 8 + shard * groupsPerLane + g) * 1152;
+        wt[g] = reinterpret_cast<const uint4 *>(panel + 128)[c % 64];
+        if constexpr (groupsPerLane == 2)
+          groupScale[g] = __half2float(__ushort_as_half(global_scales(panel)[c % 64]));
+        else
+          groupScale[g] = __half2float(reinterpret_cast<const H *>(panel)[c % 64]);
+      }
     } else {
       auto weights = fp16_panel(w, stream * D + feature, 256, 3);
 #pragma unroll
@@ -119,16 +130,25 @@ __device__ __noinline__ void verifier_control_up(const H *w, Row *rows, int coun
         break;
       float acc = 0;
       if constexpr (W4) {
-        uint4 a = inputs[t][2 * shard], b = inputs[t][2 * shard + 1];
-        uint32_t x[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        uint32_t codes[] = {wt[0].x, wt[0].y, wt[0].z, wt[0].w};
-        int dot = 0;
+        float parts[groupsPerLane];
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
-          dot = __builtin_amdgcn_sdot4((codes[k] << 4) & 0xf0f0f0f0u, x[2 * k], dot, false);
-          dot = __builtin_amdgcn_sdot4(codes[k] & 0xf0f0f0f0u, x[2 * k + 1], dot, false);
+        for (int g = 0; g < groupsPerLane; g++) {
+          int group = shard * groupsPerLane + g;
+          uint4 a = inputs[t][2 * group], b = inputs[t][2 * group + 1];
+          uint32_t x[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+          uint32_t codes[] = {wt[g].x, wt[g].y, wt[g].z, wt[g].w};
+          int dot = 0;
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            dot = __builtin_amdgcn_sdot4((codes[k] << 4) & 0xf0f0f0f0u, x[2 * k], dot, false);
+            dot = __builtin_amdgcn_sdot4(codes[k] & 0xf0f0f0f0u, x[2 * k + 1], dot, false);
+          }
+          parts[g] = __fmul_rn(float(dot), groupScale[g]);
         }
-        acc = float(dot) * groupScale;
+        // Adjacent groups form the same first pair as in the eight-column wave reduction.
+        acc = parts[0];
+        if constexpr (groupsPerLane == 2)
+          acc += parts[1];
 #pragma unroll
         for (int shift = cols; shift < 64; shift *= 2)
           acc += __shfl_down(acc, shift);
