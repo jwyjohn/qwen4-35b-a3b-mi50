@@ -10,6 +10,20 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### 三行与四行 GDN 验证 · 提交 `38761ca`
+
+| 固定请求 | 新输入 / 输出 token | 有效 prefill tok/s | 有效 decode tok/s | DFlash2 接受 / 提议 | 验证轮数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MATH-500 | 76 / 103 | 652.96 | 139.17 | 77 / 136 | 27 |
+| GPQA-Diamond | 303 / 256 | 1,236.06 | 130.14 | 173 / 319 | 82 |
+| 长上下文 | 327,680 / 1,024 | 1,822.97 | 95.88 | 568 / 1,171 | 455 |
+
+长请求用 179.75 秒完成 prefill，用 10.67 秒完成 decode，分别达到冻结上限的 **31.7% 和 22.9%**。三条请求的缓存前缀均为零。两个短请求各有 12 个输出 token 通过串行对照。数学题返回 (3, π/2)。长请求依次返回 amber、cobalt、orchid。显存采样峰值为 30,719.23 MiB，最低可用主机内存为 6.42 GiB。原始记录在 `models/qwen4-bench/dense-g32-wave/`。
+
+Prefill 的 GDN、QSA 和 W4 MoE 分别用时 50.01、49.21 和 39.47 秒。Decode 的 W4 MoE、残差混合和 GDN 分别用时 1.87、1.86 和 1.67 秒。GDN 输入投影从 0.95 降至 0.89 秒。整段 decode 仍约为 95.9 tok/s。
+
+新版本在加载权重前分配队列的 GWS 同步资源。旧顺序曾在满载回放启动期间触发驱动命令处理器页故障。改变顺序后，320K 前缀回放和本表的完整请求均完成。
+
 ### GDN 输入投影与短验证残差混合
 
 | 固定请求 | 新输入 / 输出 token | 有效 prefill tok/s | 有效 decode tok/s | DFlash2 接受 / 提议 | 验证轮数 |
