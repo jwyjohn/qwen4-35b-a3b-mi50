@@ -36,6 +36,7 @@ struct alignas(16) Row {
   float result[D];
   union {
     float a[8192];
+    H projectedGDN[8192 + 4096];
     struct {
       float sg[512], su[512], so[D];
     };

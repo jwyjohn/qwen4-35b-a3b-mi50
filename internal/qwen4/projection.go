@@ -23,23 +23,21 @@ const gdnProjectionWidth = 8192 + 4096
 func (e *Engine) canProjectGDN(arg runArgs) bool {
 	rows := uint64(arg.Count)
 	return e.hardwareVerifier && e.projection.resident >= e.targetGroups && arg.PriorState == 0 &&
-		rows >= 4096 && rows%128 == 0 && rows*Hidden*2 <= e.backup.Size &&
-		(Hidden+rows)*gdnProjectionWidth*2 <= uint64(arg.Stride)*256*4
+		rows >= 4096 && rows%128 == 0 &&
+		(gdnProjectionWidth+rows)*Hidden*2 <= uint64(arg.Stride)*256*4 &&
+		rows*e.shape[0]/2 <= uint64(^uint32(0))
 }
 
 func (e *Engine) prefillProjections(arg runArgs) error {
-	p := struct {
-		runArgs
-		Input uint64
-	}{arg, e.backup.VA}
-	// The QSA score workspace holds the transposed weights followed by the
-	// output matrix. Each following QSA layer can overwrite both matrices.
+	// The operands share the QSA score buffer until GEMM finishes. The output
+	// goes directly into the row storage consumed by convolution and gating.
 	m, n, k := uint32(gdnProjectionWidth), uint32(arg.Count), uint32(Hidden)
-	dst := arg.Scores + uint64(m*k)*2
+	dst := arg.Rows + e.projection.rowOffset
+	stride := uint32(e.shape[0] / 2)
 	gemm := projectionGEMMArgs{
-		SizeC: uint64(m * n), SizeA: uint64(m * k), SizeB: uint64(k * n),
-		D: dst, C: dst, A: arg.Scores, B: p.Input, Alpha: 1,
-		StrideD: m, BatchD: m * n, StrideC: m, BatchC: m * n,
+		SizeC: uint64(stride*(n-1) + m), SizeA: uint64(m * k), SizeB: uint64(k * n),
+		D: dst, C: dst, A: arg.Scores, B: arg.Scores + uint64(m*k)*2, Alpha: 1,
+		StrideD: stride, BatchD: stride * n, StrideC: stride, BatchC: stride * n,
 		StrideA: m, BatchA: m * k, StrideB: k, BatchB: k * n,
 		M: m, N: n, Batch: 1, K: k, GridM: m / 128, GridN: n / 128,
 		Blocks: n / 128, Remainder: 1, Magic: 0x80000001,
@@ -47,12 +45,12 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 	// A zero Stagger keeps the original ascending DOT2 accumulation order.
 	span := e.projection.begin
 	for layer := int32(0); layer < 40; layer++ {
-		p.End = layer + 1
-		enqueue(e.GPU, span, e.targetGroups, &p)
-		p.First = layer
+		arg.End = layer + 1
+		enqueue(e.GPU, span, e.targetGroups, &arg)
+		arg.First = layer
 		span = e.projection.resume
 		if layer%4 == 3 {
-			enqueue(e.GPU, e.sparsePrefill, min(n*2, e.groups*32), &p.runArgs)
+			enqueue(e.GPU, e.sparsePrefill, min(n*2, e.groups*32), &arg)
 		} else {
 			e.q.Submit(&kfd.Dispatch{
 				Kernel: e.projection.gemm, Grid: [3]uint32{gemm.GridM * 256, gemm.GridN, 1},
@@ -61,5 +59,5 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 			})
 		}
 	}
-	return dispatch(e.GPU, span, e.targetGroups, &p)
+	return dispatch(e.GPU, span, e.targetGroups, &arg)
 }

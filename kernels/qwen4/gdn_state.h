@@ -6,8 +6,15 @@ namespace q4 {
 struct alignas(16) GDNBlock {
   float q[128], k[128], v[256], alpha[2], beta[2];
 };
+template <bool Projected>
+__device__ __forceinline__ float gdn_input(const Row &row, int channel) {
+  if constexpr (Projected)
+    return __half2float(row.projectedGDN[channel]);
+  return row.a[channel];
+}
 // Convolve four successive positions with one register window. Write normalized
 // queries, keys, and values directly in the layout consumed by the recurrent loop.
+template <bool Projected>
 __device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, H *history) {
   constexpr int Steps = 4;
   auto blocks = reinterpret_cast<GDNBlock *>(run.scores);
@@ -27,7 +34,7 @@ __device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, 
 #pragma unroll
       for (int k = 0; k < 3; k++) {
         int prior = t0 - 3 + k, pos = run.start + prior;
-        window[half][k] = prior >= 0 ? run.r[prior].a[channel]
+        window[half][k] = prior >= 0 ? gdn_input<Projected>(run.r[prior], channel)
                           : pos >= 0 ? __half2float(history[(pos % 3) * 8192 + channel])
                                      : 0.f;
       }
@@ -36,7 +43,7 @@ __device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, 
       float pair[2];
 #pragma unroll
       for (int half = 0; half < 2; half++) {
-        float x = run.r[t].a[ch + 64 * half];
+        float x = gdn_input<Projected>(run.r[t], ch + 64 * half);
         float v = x * weights[half][3];
 #pragma unroll
         for (int k = 0; k < 3; k++)
