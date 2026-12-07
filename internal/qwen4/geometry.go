@@ -2,7 +2,7 @@ package qwen4
 
 import (
 	"fmt"
-	"inkling-2-mini/kernels"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/kernels"
 	"slices"
 	"strings"
 )

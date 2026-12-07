@@ -1,14 +1,18 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"inkling-2-mini/internal/model"
-	"inkling-2-mini/internal/ojson"
-	"inkling-2-mini/internal/tokenizer"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/model"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/ojson"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/tokenizer"
 )
 
 func TestToolHistoryTemplate(t *testing.T) {
@@ -28,28 +32,32 @@ func TestToolHistoryTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := renderChat(o, tools)
+	tok := frameTokenizer(t)
+	ids, err := qwenChat(tok, o, tools)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `<|message_system|>tool_declare<|content_xml|>[{"description":"","name":"lookup","parameters":{"properties":{"a":{},"z":{}},"type":"object"},"type":"function"}]<|end_message|>` +
-		"<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>查订单<|end_message|>" +
-		`<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"a":{"y":1,"b":0},"z":2}}<|end_message|><|content_model_end_sampling|>` +
-		"<|message_tool|>lookup<|content_text|>完成<|end_message|>"
-	if got != want {
-		t.Fatalf("rendered tool history:\n%s\nwant:\n%s", got, want)
+	got := tok.Decode(ids, false)
+	for _, want := range []string{
+		"<|im_start|>user\n查订单<|im_end|>",
+		"<think></think><tool_call>\n<function=lookup>\n<parameter=z>\n2\n</parameter>\n<parameter=a>\n{\"y\": 1, \"b\": 0}\n</parameter>\n</function>\n</tool_call>",
+		"<|im_start|>tool\n完成\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
 	}
 }
 
 func TestToolChoice(t *testing.T) {
 	for _, tc := range []struct {
-		choice, prefix   string
-		enabled, invalid bool
+		choice, name               string
+		enabled, required, invalid bool
 	}{
-		{`"auto"`, "", true, false}, {`"none"`, "", false, false},
-		{`"required"`, `{"name":`, true, false},
-		{`{"type":"function","function":{"name":"one"}}`, `{"name":"one","args":`, true, false},
-		{`{"type":"function","function":{"name":"missing"}}`, "", false, true},
+		{`"auto"`, "", true, false, false}, {`"none"`, "", false, false, false},
+		{`"required"`, "", true, true, false},
+		{`{"type":"function","function":{"name":"one"}}`, "one", true, true, false},
+		{`{"type":"function","function":{"name":"missing"}}`, "", false, false, true},
 	} {
 		req, err := ojson.Parse([]byte(`{"tools":[{"function":{"name":"one"}},{"function":{"name":"two"}}],"tool_choice":` + tc.choice + `}`))
 		if err != nil {
@@ -59,7 +67,7 @@ func TestToolChoice(t *testing.T) {
 		if (err != nil) != tc.invalid {
 			t.Fatalf("%s: %v", tc.choice, err)
 		}
-		if err == nil && (tools.callPrefix() != tc.prefix || (len(tools.specs) > 0) != tc.enabled) {
+		if err == nil && (tools.forcedName != tc.name || tools.required != tc.required || (len(tools.specs) > 0) != tc.enabled) {
 			t.Errorf("choice %s: %+v", tc.choice, tools)
 		}
 	}
@@ -67,23 +75,31 @@ func TestToolChoice(t *testing.T) {
 
 func frameTokenizer(t *testing.T) *tokenizer.Tokenizer {
 	t.Helper()
-	vocab := map[string]int{"Ġ": 32}
-	for ch := '!'; ch <= '~'; ch++ {
-		vocab[string(ch)] = int(ch)
+	dir := t.TempDir()
+	// Use byte tokens for test text. Fill the other base ranks with distinct binary keys.
+	var ranks strings.Builder
+	for id := 0; id < 248044; id++ {
+		key := []byte{byte(id)}
+		if id >= 256 {
+			key = []byte{0xff, byte(id >> 16), byte(id >> 8), byte(id)}
+		}
+		fmt.Fprintf(&ranks, "%s %d\n", base64.StdEncoding.EncodeToString(key), id)
 	}
-	var added []map[string]any
-	for i, mark := range []string{"message_model", "content_invoke_tool_json", "end_message", "content_thinking", "content_text", "content_model_end_sampling"} {
-		added = append(added, map[string]any{"id": 128 + i, "content": "<|" + mark + "|>", "special": true})
+	if err := os.WriteFile(filepath.Join(dir, "tiktoken.model"), []byte(ranks.String()), 0600); err != nil {
+		t.Fatal(err)
 	}
-	raw, err := json.Marshal(map[string]any{"model": map[string]any{"type": "BPE", "vocab": vocab}, "added_tokens": added})
+	added := map[int]map[string]string{}
+	for i, mark := range []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"} {
+		added[248045+i] = map[string]string{"content": mark}
+	}
+	raw, err := json.Marshal(map[string]any{"added_tokens_decoder": added})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := tokenizer.Compile(raw)
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tokenizer_config.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	tok, err := tokenizer.Load(b)
+	tok, err := tokenizer.LoadQwen4(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,24 +108,24 @@ func frameTokenizer(t *testing.T) *tokenizer.Tokenizer {
 
 func TestToolOutputFrames(t *testing.T) {
 	tok := frameTokenizer(t)
-	const head = "<|message_model|>lookup<|content_invoke_tool_json|>"
+	const head = "<tool_call>\n<function=lookup>\n"
 	const args = `{"k":"}"}`
-	const call = head + `{"name":"lookup","args":` + args + `}<|end_message|>`
+	const call = head + "<parameter=k>\n}\n</parameter>\n</function>\n</tool_call>"
 	for _, tc := range []struct {
 		name, output, text, reasoning string
 		parallel                      bool
 		count                         int
 		invalid                       bool
 	}{
-		{"multiple", "<|message_model|><|content_thinking|>plan<|end_message|>" + call + call + "<|message_model|><|content_text|>done<|end_message|>", "done", "plan", true, 2, false},
+		{"multiple", "<think>plan</think>" + call + call + "done", "done", "plan", true, 2, false},
 		{"single", call + call, "", "", false, 1, false},
-		{"truncated", head + `{"name":"lookup","args":`, "", "", true, 0, false},
-		{"invalid", head + `{"name":"lookup","args":[]}<|end_message|>`, "", "", true, 0, true},
-		{"unknown", head + `{"name":"other","args":{}}<|end_message|>`, "", "", true, 0, true},
-		{"plain", `{"name":"lookup","args":{}}`, `{"name":"lookup","args":{}}`, "", true, 0, false},
+		{"truncated", head + "<parameter=k>", "", "", true, 0, false},
+		{"invalid", head + "<parameter=k>\nmissing end\n</function>\n</tool_call>", "", "", true, 0, true},
+		{"unknown", strings.Replace(call, "function=lookup", "function=other", 1), "", "", true, 0, true},
+		{"plain", `{"k":1}`, `{"k":1}`, "", true, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newChatOutput(tok, &genOptions{}, chatTools{names: map[string]bool{"lookup": true}, parallel: tc.parallel})
+			p := newChatOutput(tok, &genOptions{}, chatTools{names: map[string]bool{"lookup": true}, parallel: tc.parallel}, "off")
 			var text, reasoning strings.Builder
 			seen := map[string]bool{}
 			for _, id := range tok.Encode(tc.output) {
@@ -142,15 +158,15 @@ func (reply toolReply) Generate(req *model.Request, emit func(model.Step) bool) 
 			break
 		}
 	}
-	return &model.Result{Stopped: true, StopToken: 200006, Output: len(reply), PromptTokens: len(req.Prompt)}, nil
+	return &model.Result{Stopped: true, StopToken: qwenEOS, Output: len(reply), PromptTokens: len(req.Prompt)}, nil
 }
 
 func TestNamedToolHTTP(t *testing.T) {
 	tok := frameTokenizer(t)
-	// The request pre-fills the tool name and the opening of the JSON envelope.
-	s := NewInkling(toolReply(tok.Encode(`{"id":2}}<|end_message|><|content_model_end_sampling|>`)), tok, 4096)
+	// The named choice puts the opening function tag in the prompt.
+	s := NewQwen4(toolReply(tok.Encode("<parameter=id>\n2\n</parameter>\n</function>\n</tool_call>")), tok, 4096)
 	defer close(s.jobs)
-	body := `"messages":[{"role":"user","content":"lookup"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"lookup"}}`
+	body := `"messages":[{"role":"user","content":"lookup"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"properties":{"id":{"type":"integer"}}}}}],"tool_choice":{"type":"function","function":{"name":"lookup"}}`
 	for _, stream := range []string{"true", "false"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", strings.NewReader(`{"stream":`+stream+","+body+"}"))

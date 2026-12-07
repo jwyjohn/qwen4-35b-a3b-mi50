@@ -4,12 +4,6 @@ package kernels
 
 import _ "embed"
 
-//go:embed inkling/libinkling.co
-var Inkling []byte
-
-//go:embed inkling/libinkling_prefill.co
-var InklingPrefill []byte
-
 //go:embed blit.co
 var Blit []byte
 

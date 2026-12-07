@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"inkling-2-mini/internal/ojson"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/ojson"
 )
 
 func TestQwenToolParameterTypes(t *testing.T) {

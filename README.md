@@ -62,4 +62,4 @@ QWEN4_PROFILE=all python3 tools/qwen4/measure.py --output "$run_dir" --device "$
 python3 tools/qwen4/phase_profile.py "$run_dir" --case long
 ```
 
-The original local run directory is `models/qwen4-bench/dense-g32-early-index-panels/`. It contains token IDs, engine timings, and resource samples. The engineering record contains earlier measurements and controlled comparisons. [Engineering record in Chinese](docs/QWEN4-35B-A3B-PLAN.zh-CN.md) · [Original Inkling engine documentation](README.inkling.md)
+The original local run directory is `models/qwen4-bench/dense-g32-early-index-panels/`. It contains token IDs, engine timings, and resource samples. The engineering record contains earlier measurements and controlled comparisons. [Engineering record in Chinese](docs/QWEN4-35B-A3B-PLAN.zh-CN.md)

@@ -62,4 +62,4 @@ QWEN4_PROFILE=all python3 tools/qwen4/measure.py --output "$run_dir" --device "$
 python3 tools/qwen4/phase_profile.py "$run_dir" --case long
 ```
 
-原始记录在测试机的 `models/qwen4-bench/dense-g32-early-index-panels/`，包含 token ID、引擎计时和资源采样。工程记录保存了历次测量和对照实验。[工程记录](docs/QWEN4-35B-A3B-PLAN.zh-CN.md) · [原 Inkling 引擎文档](README.inkling.zh-CN.md)
+原始记录在测试机的 `models/qwen4-bench/dense-g32-early-index-panels/`，包含 token ID、引擎计时和资源采样。工程记录保存了历次测量和对照实验。[工程记录](docs/QWEN4-35B-A3B-PLAN.zh-CN.md)

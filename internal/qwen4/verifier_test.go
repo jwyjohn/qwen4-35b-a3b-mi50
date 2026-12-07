@@ -5,8 +5,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"inkling-2-mini/internal/model"
-	"inkling-2-mini/internal/sample"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/model"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/sample"
 )
 
 // The verifier must produce each serial row even when later rows are rejected.

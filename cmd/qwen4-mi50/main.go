@@ -4,15 +4,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"inkling-2-mini/internal/server"
-	"inkling-2-mini/internal/tokenizer"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/server"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/tokenizer"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
-	"inkling-2-mini/internal/model"
-	"inkling-2-mini/internal/qwen4"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/model"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/qwen4"
 )
 
 func rate(tokens int, duration time.Duration) float64 {

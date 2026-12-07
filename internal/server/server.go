@@ -17,14 +17,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"inkling-2-mini/internal/model"
-	"inkling-2-mini/internal/ojson"
-	"inkling-2-mini/internal/sample"
-	"inkling-2-mini/internal/tokenizer"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/model"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/ojson"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/sample"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/tokenizer"
 )
-
-// ModelName is the id clients address the model by.
-const ModelName = "thinkingmachines/Inkling-2-Mini"
 
 const maxBodyBytes = 1 << 30
 
@@ -36,8 +33,6 @@ type Backend interface {
 
 // Server owns the single GPU worker.
 type Server struct {
-	modelID    string
-	eos        int32
 	backend    Backend
 	Tok        *tokenizer.Tokenizer
 	MaxContext int
@@ -55,14 +50,6 @@ type job struct {
 type jobResult struct {
 	res *model.Result
 	err error
-}
-
-// NewInkling starts the GPU worker. KFD queues are not thread-bound, but pinning the worker
-// keeps its polling loop on one core.
-func NewInkling(e Backend, tok *tokenizer.Tokenizer, maxContext int) *Server {
-	s := &Server{modelID: ModelName, eos: 200006, backend: e, Tok: tok, MaxContext: maxContext, jobs: make(chan *job, 1024)}
-	go s.worker()
-	return s
 }
 
 func (s *Server) worker() {
@@ -121,8 +108,8 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 
 func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"object": "list", "data": []any{map[string]any{
-		"id": s.modelID, "object": "model", "created": time.Now().Unix(), "owned_by": "thinkingmachines",
-		"root": s.modelID, "parent": nil, "max_model_len": s.MaxContext,
+		"id": Qwen4Name, "object": "model", "created": time.Now().Unix(), "owned_by": "Qwen",
+		"root": Qwen4Name, "parent": nil, "max_model_len": s.MaxContext,
 	}}})
 }
 
@@ -233,7 +220,7 @@ func (s *Server) parseOptions(o *ojson.Object, promptLen int) (*genOptions, erro
 	if promptLen >= s.MaxContext {
 		return nil, fmt.Errorf("this model's maximum context length is %d tokens, but the prompt has %d tokens", s.MaxContext, promptLen)
 	}
-	g := &genOptions{logprobs: -1, skipSpecial: true, stopTokens: map[int32]bool{s.eos: true}}
+	g := &genOptions{logprobs: -1, skipSpecial: true, stopTokens: map[int32]bool{qwenEOS: true}}
 	p := &g.params
 	p.Temperature, p.TopP, p.RepetitionPenalty = 1, 1, 1
 	if v, ok := numOf(o, "temperature"); ok {
@@ -438,7 +425,7 @@ func (s *Server) finishReason(res *model.Result, hitStop bool) (string, any) {
 	case hitStop:
 		return "stop", nil
 	case res != nil && res.Stopped:
-		if res.StopToken == s.eos {
+		if res.StopToken == qwenEOS {
 			return "stop", nil
 		}
 		return "stop", res.StopToken

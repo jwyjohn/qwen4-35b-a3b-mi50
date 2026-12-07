@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 )
 
+const qwenBaseTokens = 248044
+
 var qwen4Piece = regexp.MustCompile(`^(?:(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\p{Z}\t-\r\x{0085}\p{L}\p{M}\p{N}]+[\r\n]*|[\p{Z}\t-\r\x{0085}]*[\r\n]+)`)
 
 func qwen4Split(s string) int {
@@ -49,7 +51,7 @@ func LoadQwen4(dir string) (*Tokenizer, error) {
 		return nil, err
 	}
 	defer f.Close()
-	t := &Tokenizer{tokens: make([][]byte, count), flags: make([]byte, count), whole: map[string]int32{}, merges: map[uint64]mergeRule{}, split: qwen4Split}
+	t := &Tokenizer{tokens: make([][]byte, count), whole: map[string]int32{}, merges: map[uint64]mergeRule{}}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		a := strings.Fields(sc.Text())
@@ -61,7 +63,7 @@ func LoadQwen4(dir string) (*Tokenizer, error) {
 			return nil, err
 		}
 		id, err := strconv.Atoi(a[1])
-		if err != nil || id < 0 || id >= 248044 || t.tokens[id] != nil {
+		if err != nil || id < 0 || id >= qwenBaseTokens || t.tokens[id] != nil {
 			return nil, fmt.Errorf("invalid base token ID")
 		}
 		t.tokens[id] = v
@@ -70,7 +72,7 @@ func LoadQwen4(dir string) (*Tokenizer, error) {
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	if len(t.whole) != 248044 {
+	if len(t.whole) != qwenBaseTokens {
 		return nil, fmt.Errorf("incomplete Qwen4 vocabulary")
 	}
 	for i := range t.byteIDs {
@@ -102,13 +104,12 @@ func LoadQwen4(dir string) (*Tokenizer, error) {
 	if err = json.Unmarshal(raw, &config); err != nil {
 		return nil, err
 	}
-	for i := 248044; i < count; i++ {
+	for i := qwenBaseTokens; i < count; i++ {
 		s := config.Added[i].Content
 		if s == "" {
 			s = fmt.Sprintf("<|reserved_token_%d|>", i)
 		}
 		t.tokens[i] = []byte(s)
-		t.flags[i] = flagSpecial | flagAdded
 		t.added = append(t.added, addedToken{s, int32(i)})
 	}
 	sort.Slice(t.added, func(i, j int) bool { return len(t.added[i].text) > len(t.added[j].text) })

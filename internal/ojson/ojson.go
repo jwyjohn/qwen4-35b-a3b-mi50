@@ -6,7 +6,6 @@ package ojson
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -247,18 +246,11 @@ func (p *parser) str() (string, error) {
 // Encode writes UTF-8 JSON in insertion order with spaced separators.
 func Encode(v Value) string {
 	var b strings.Builder
-	encode(&b, v, false, " ")
+	encode(&b, v)
 	return b.String()
 }
 
-// Compact writes UTF-8 JSON with optional recursive key sorting.
-func Compact(v Value, sortKeys bool) string {
-	var b strings.Builder
-	encode(&b, v, sortKeys, "")
-	return b.String()
-}
-
-func encode(b *strings.Builder, v Value, sortKeys bool, space string) {
+func encode(b *strings.Builder, v Value) {
 	switch x := v.(type) {
 	case nil:
 		b.WriteString("null")
@@ -276,27 +268,20 @@ func encode(b *strings.Builder, v Value, sortKeys bool, space string) {
 		b.WriteByte('[')
 		for i, e := range x {
 			if i > 0 {
-				b.WriteByte(',')
-				b.WriteString(space)
+				b.WriteString(", ")
 			}
-			encode(b, e, sortKeys, space)
+			encode(b, e)
 		}
 		b.WriteByte(']')
 	case *Object:
 		b.WriteByte('{')
-		keys := x.Keys
-		if sortKeys {
-			keys = slices.Sorted(slices.Values(keys))
-		}
-		for i, k := range keys {
+		for i, k := range x.Keys {
 			if i > 0 {
-				b.WriteByte(',')
-				b.WriteString(space)
+				b.WriteString(", ")
 			}
 			EncodeString(b, k)
-			b.WriteByte(':')
-			b.WriteString(space)
-			encode(b, x.Vals[k], sortKeys, space)
+			b.WriteString(": ")
+			encode(b, x.Vals[k])
 		}
 		b.WriteByte('}')
 	default:

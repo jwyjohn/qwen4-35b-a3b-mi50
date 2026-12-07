@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"inkling-2-mini/internal/model"
-	"inkling-2-mini/internal/ojson"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/model"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/ojson"
 )
 
 func (s *Server) promptTokens(o *ojson.Object) ([]int32, error) {
@@ -95,7 +95,7 @@ func (s *Server) completions(w http.ResponseWriter, r *http.Request) {
 	id := newID("cmpl-")
 	created := time.Now().Unix()
 	base := func(choice map[string]any) map[string]any {
-		return map[string]any{"id": id, "object": "text_completion", "created": created, "model": s.modelID,
+		return map[string]any{"id": id, "object": "text_completion", "created": created, "model": Qwen4Name,
 			"choices": []any{choice}}
 	}
 	j := s.submit(r, g.request(prompt))
@@ -180,7 +180,7 @@ func (s *Server) completions(w http.ResponseWriter, r *http.Request) {
 	}
 	sendSSE(w, f, base(map[string]any{"index": 0, "text": rest, "logprobs": nil, "finish_reason": reason, "stop_reason": stopReason}))
 	if g.includeUsage {
-		chunk := map[string]any{"id": id, "object": "text_completion", "created": created, "model": s.modelID,
+		chunk := map[string]any{"id": id, "object": "text_completion", "created": created, "model": Qwen4Name,
 			"choices": []any{}, "usage": usageOf(len(prompt), n, result.res.CachedTokens)}
 		sendSSE(w, f, chunk)
 	}

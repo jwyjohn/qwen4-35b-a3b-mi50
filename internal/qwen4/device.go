@@ -12,8 +12,8 @@ import (
 	"time"
 	"unsafe"
 
-	"inkling-2-mini/internal/kfd"
-	"inkling-2-mini/kernels"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/kfd"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/kernels"
 )
 
 type runArgs struct {

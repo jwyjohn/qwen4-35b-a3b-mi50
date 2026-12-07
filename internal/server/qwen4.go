@@ -3,17 +3,18 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"inkling-2-mini/internal/ojson"
-	"inkling-2-mini/internal/tokenizer"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/ojson"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/tokenizer"
 	"regexp"
 	"slices"
 	"strings"
 )
 
 const Qwen4Name = "Qwen/Qwen4-35B-A3B"
+const qwenEOS = 248046
 
 func NewQwen4(e Backend, t *tokenizer.Tokenizer, capacity int) *Server {
-	s := &Server{modelID: Qwen4Name, eos: 248046, backend: e, Tok: t, MaxContext: capacity, jobs: make(chan *job, 1024)}
+	s := &Server{backend: e, Tok: t, MaxContext: capacity, jobs: make(chan *job, 1024)}
 	go s.worker()
 	return s
 }
@@ -255,8 +256,7 @@ func (p *chatOutput) qwenEndCall() chatPart {
 		return chatPart{}
 	}
 	var properties *ojson.Object
-	for _, v := range p.tools.specs {
-		spec := v.(*ojson.Object)
+	for _, spec := range p.tools.specs {
 		if spec.Str("name") == m[1] {
 			properties = spec.Obj("parameters").Obj("properties")
 			break
@@ -272,11 +272,20 @@ func (p *chatOutput) qwenEndCall() chatPart {
 		args[param[1]] = qwenArgument(param[2], properties.Obj(param[1]))
 		body = body[len(param[0]):]
 	}
-	b, err := json.Marshal(map[string]any{"name": m[1], "args": args})
+	if len(p.tools.names) == 0 || !p.tools.parallel && len(p.calls) > 0 {
+		return chatPart{}
+	}
+	name := m[1]
+	if !p.tools.names[name] || p.tools.forcedName != "" && name != p.tools.forcedName {
+		p.err = fmt.Errorf("model returned an unexpected tool name %q", name)
+		return chatPart{}
+	}
+	b, err := json.Marshal(args)
 	if err != nil {
 		p.err = err
 		return chatPart{}
 	}
-	p.body.Write(b)
-	return p.endCall()
+	call := toolCall{ID: newID("call_"), Type: "function", Function: functionCall{Name: name, Arguments: string(b)}}
+	p.calls = append(p.calls, call)
+	return chatPart{call: &call}
 }

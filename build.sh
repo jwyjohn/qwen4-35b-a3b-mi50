@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-target=${1:-inkling-2-mini}
-if [[ $# -gt 1 || ( $target != inkling-2-mini && $target != qwen4-mi50 ) ]]; then
-  echo "usage: $0 [inkling-2-mini|qwen4-mi50]" >&2
+target=${1:-qwen4-mi50}
+if [[ $# -gt 1 || $target != qwen4-mi50 ]]; then
+  echo "usage: $0 [qwen4-mi50]" >&2
   exit 2
 fi
 mkdir -p dist

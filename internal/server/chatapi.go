@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"inkling-2-mini/internal/model"
-	"inkling-2-mini/internal/ojson"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/model"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/ojson"
 )
 
 func (s *Server) chatPrompt(o *ojson.Object) ([]int32, chatTools, error) {
@@ -15,15 +15,8 @@ func (s *Server) chatPrompt(o *ojson.Object) ([]int32, chatTools, error) {
 	if err != nil {
 		return nil, tools, err
 	}
-	if s.modelID == Qwen4Name {
-		ids, err := qwenChat(s.Tok, o, tools)
-		return ids, tools, err
-	}
-	prompt, err := renderChat(o, tools)
-	if err != nil {
-		return nil, tools, err
-	}
-	return s.Tok.Encode(prompt), tools, nil
+	ids, err := qwenChat(s.Tok, o, tools)
+	return ids, tools, err
 }
 
 func (s *Server) tokenize(w http.ResponseWriter, r *http.Request) {
@@ -114,18 +107,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	id := newID("chatcmpl-")
 	created := time.Now().Unix()
 	j := s.submit(r, g.request(prompt))
-	out := newChatOutput(s.Tok, g, tools)
-	if s.modelID == Qwen4Name {
-		effort, _ := qwenEffort(o)
-		out.body.Reset()
-		out.field = "reasoning"
-		if tools.required {
-			out.field = "tool_calls"
-			out.body.WriteString(tools.qwenPrefix())
-		} else if effort == "off" {
-			out.field = "content"
-		}
-	}
+	effort, _ := qwenEffort(o)
+	out := newChatOutput(s.Tok, g, tools, effort)
 	finish := func(result jobResult) (string, any, error) {
 		if result.err != nil {
 			return "", nil, result.err
@@ -140,7 +123,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if reason == "stop" && len(out.calls) > 0 {
 			reason = "tool_calls"
 		}
-		if tools.required && len(out.calls) == 0 && result.res != nil && result.res.StopToken == s.eos && out.track.hit == "" {
+		if tools.required && len(out.calls) == 0 && result.res != nil && result.res.StopToken == qwenEOS && out.track.hit == "" {
 			return "", nil, fmt.Errorf("model ended without the required tool call")
 		}
 		return reason, stop, nil
@@ -190,7 +173,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if g.tokenIDs {
 			choice["token_ids"] = ids
 		}
-		resp := map[string]any{"id": id, "object": "chat.completion", "created": created, "model": s.modelID,
+		resp := map[string]any{"id": id, "object": "chat.completion", "created": created, "model": Qwen4Name,
 			"choices": []any{choice}, "usage": usageOf(len(prompt), len(ids), result.res.CachedTokens)}
 		if g.tokenIDs {
 			resp["prompt_token_ids"] = prompt
@@ -201,7 +184,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	f := sseHeaders(w)
 	chunkOf := func(choice map[string]any) map[string]any {
-		return map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.modelID,
+		return map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": Qwen4Name,
 			"choices": []any{choice}}
 	}
 	send := func(delta map[string]any, finish, stop any, lp any, ids []int32, n int) {
@@ -260,7 +243,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	send(map[string]any{}, reason, stopReason, nil, nil, n)
 	if g.includeUsage {
-		sendSSE(w, f, map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.modelID,
+		sendSSE(w, f, map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": Qwen4Name,
 			"choices": []any{}, "usage": usageOf(len(prompt), n, result.res.CachedTokens)})
 	}
 	fmt.Fprint(w, "data: [DONE]\n\n")

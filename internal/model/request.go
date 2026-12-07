@@ -2,7 +2,7 @@
 package model
 
 import (
-	"inkling-2-mini/internal/sample"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/sample"
 	"time"
 )
 

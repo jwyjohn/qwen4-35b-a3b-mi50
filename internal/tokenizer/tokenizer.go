@@ -1,122 +1,9 @@
-// Package tokenizer implements the Inkling tokenizer: BPE with GPT-2 byte-level
-// symbols, a fixed pre-tokenizer split, and literal added tokens.
+// Package tokenizer encodes and decodes Qwen4 text and control tokens.
 package tokenizer
 
 import (
-	"bytes"
 	"container/heap"
-	"encoding/binary"
-	"encoding/json"
-	"fmt"
-	"sort"
 	"strings"
-)
-
-const compiledMagic = "INKLTOK1"
-
-// byteLevelTable is GPT-2's bytes_to_unicode mapping: rune -> raw byte.
-func byteLevelTable() map[rune]byte {
-	out := map[rune]byte{}
-	n := 0
-	for b := 0; b < 256; b++ {
-		if (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF) {
-			out[rune(b)] = byte(b)
-		} else {
-			out[rune(256+n)] = byte(b)
-			n++
-		}
-	}
-	return out
-}
-
-func symbolsToBytes(s string, table map[rune]byte) ([]byte, error) {
-	out := make([]byte, 0, len(s))
-	for _, r := range s {
-		b, ok := table[r]
-		if !ok {
-			return nil, fmt.Errorf("token %q has a rune outside the byte-level alphabet", s)
-		}
-		out = append(out, b)
-	}
-	return out, nil
-}
-
-// Compile converts tokenizer.json to the compact form stored in the payload.
-func Compile(raw []byte) ([]byte, error) {
-	var tj struct {
-		AddedTokens []struct {
-			ID      int32  `json:"id"`
-			Content string `json:"content"`
-			Special bool   `json:"special"`
-		} `json:"added_tokens"`
-		Model struct {
-			Type   string           `json:"type"`
-			Vocab  map[string]int32 `json:"vocab"`
-			Merges [][2]string      `json:"merges"`
-		} `json:"model"`
-	}
-	if err := json.Unmarshal(raw, &tj); err != nil {
-		return nil, err
-	}
-	if tj.Model.Type != "BPE" {
-		return nil, fmt.Errorf("model type %q is not BPE", tj.Model.Type)
-	}
-	table := byteLevelTable()
-	var maxID int32
-	for _, id := range tj.Model.Vocab {
-		if id > maxID {
-			maxID = id
-		}
-	}
-	for _, a := range tj.AddedTokens {
-		if a.ID > maxID {
-			maxID = a.ID
-		}
-	}
-	n := int(maxID) + 1
-	toks := make([][]byte, n)
-	flags := make([]byte, n)
-	for s, id := range tj.Model.Vocab {
-		b, err := symbolsToBytes(s, table)
-		if err != nil {
-			return nil, err
-		}
-		toks[id] = b
-	}
-	for _, a := range tj.AddedTokens {
-		toks[a.ID] = []byte(a.Content)
-		flags[a.ID] = flagAdded
-		if a.Special {
-			flags[a.ID] |= flagSpecial
-		}
-	}
-	var buf bytes.Buffer
-	buf.WriteString(compiledMagic)
-	le := binary.LittleEndian
-	binary.Write(&buf, le, uint32(n))
-	for i := 0; i < n; i++ {
-		buf.WriteByte(flags[i])
-		binary.Write(&buf, le, uint16(len(toks[i])))
-		buf.Write(toks[i])
-	}
-	binary.Write(&buf, le, uint32(len(tj.Model.Merges)))
-	for _, m := range tj.Model.Merges {
-		l, ok1 := tj.Model.Vocab[m[0]]
-		r, ok2 := tj.Model.Vocab[m[1]]
-		v, ok3 := tj.Model.Vocab[m[0]+m[1]]
-		if !ok1 || !ok2 || !ok3 {
-			return nil, fmt.Errorf("merge %q + %q is not in the vocabulary", m[0], m[1])
-		}
-		binary.Write(&buf, le, l)
-		binary.Write(&buf, le, r)
-		binary.Write(&buf, le, v)
-	}
-	return buf.Bytes(), nil
-}
-
-const (
-	flagAdded   = 1
-	flagSpecial = 2
 )
 
 type mergeRule struct {
@@ -124,11 +11,9 @@ type mergeRule struct {
 	id   int32
 }
 
-// Tokenizer encodes and decodes. It is safe for concurrent use after Load.
+// Tokenizer encodes and decodes. It is safe for concurrent use after loading.
 type Tokenizer struct {
-	split   func(string) int
 	tokens  [][]byte
-	flags   []byte
 	whole   map[string]int32
 	merges  map[uint64]mergeRule
 	byteIDs [256]int32
@@ -141,48 +26,7 @@ type addedToken struct {
 	id   int32
 }
 
-// Load parses the compiled form.
-func Load(b []byte) (*Tokenizer, error) {
-	if len(b) < 12 || string(b[:8]) != compiledMagic {
-		return nil, fmt.Errorf("bad compiled tokenizer")
-	}
-	le := binary.LittleEndian
-	n := int(le.Uint32(b[8:]))
-	p := 12
-	t := &Tokenizer{split: inklingSplit, tokens: make([][]byte, n), flags: make([]byte, n), whole: make(map[string]int32, n)}
-	for i := 0; i < n; i++ {
-		t.flags[i] = b[p]
-		l := int(le.Uint16(b[p+1:]))
-		t.tokens[i] = b[p+3 : p+3+l]
-		p += 3 + l
-		if l > 0 && t.flags[i]&flagAdded == 0 {
-			t.whole[string(t.tokens[i])] = int32(i)
-		}
-		if t.flags[i]&flagAdded != 0 {
-			t.added = append(t.added, addedToken{string(t.tokens[i]), int32(i)})
-		}
-	}
-	for i := range t.byteIDs {
-		t.byteIDs[i] = -1
-		if id, ok := t.whole[string([]byte{byte(i)})]; ok {
-			t.byteIDs[i] = id
-		}
-	}
-	nm := int(le.Uint32(b[p:]))
-	p += 4
-	t.merges = make(map[uint64]mergeRule, nm)
-	for i := 0; i < nm; i++ {
-		l, r, v := le.Uint32(b[p:]), le.Uint32(b[p+4:]), le.Uint32(b[p+8:])
-		p += 12
-		t.merges[uint64(l)<<32|uint64(r)] = mergeRule{int32(i), int32(v)}
-	}
-	sort.SliceStable(t.added, func(i, j int) bool { return len(t.added[i].text) > len(t.added[j].text) })
-	t.addedBy = map[byte][]int{}
-	for i, a := range t.added {
-		t.addedBy[a.text[0]] = append(t.addedBy[a.text[0]], i)
-	}
-	return t, nil
-}
+func (t *Tokenizer) VocabSize() int { return len(t.tokens) }
 
 type bpeItem struct {
 	rank  int32
@@ -276,7 +120,7 @@ func (t *Tokenizer) bpe(piece string, out []int32) []int32 {
 func (t *Tokenizer) encodePlain(s string, out []int32) []int32 {
 	s = strings.ToValidUTF8(s, "�")
 	for i := 0; i < len(s); {
-		e := i + t.split(s[i:])
+		e := i + qwen4Split(s[i:])
 		out = t.bpe(s[i:e], out)
 		i = e
 	}
@@ -309,7 +153,7 @@ func (t *Tokenizer) Encode(s string) []int32 {
 
 // IsSpecial reports whether id is a special token, which output text omits.
 func (t *Tokenizer) IsSpecial(id int32) bool {
-	return int(id) < len(t.flags) && t.flags[id]&flagSpecial != 0
+	return id >= qwenBaseTokens && int(id) < len(t.tokens)
 }
 
 // TokenBytes returns the raw bytes of id; unknown ids have none.

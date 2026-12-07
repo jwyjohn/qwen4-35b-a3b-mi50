@@ -1,7 +1,7 @@
 package qwen4
 
 import (
-	"inkling-2-mini/internal/kfd"
+	"github.com/jwyjohn/qwen4-35b-a3b-mi50/internal/kfd"
 	"sort"
 	"time"
 )
