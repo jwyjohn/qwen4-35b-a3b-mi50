@@ -2,6 +2,7 @@ package qwen4
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -16,18 +17,19 @@ import (
 )
 
 type runArgs struct {
-	Target, Cache, Rows, Barrier, Embedding, PLE, Logits, Scores, Selected, Ticks, Verify, Winners uint64
-	Start, Count, Capacity, Stride, First, End, LogitFrom                                          int32
+	Target, Cache, Rows, Barrier, Embedding, PLE, Logits, Scores, Selected, Ticks, Verify, Winners, Routes uint64
+	Start, Count, Capacity, Stride, First, End, LogitFrom                                                  int32
 }
 type GPU struct {
 	d                                 *kfd.Device
 	q                                 *kfd.Queue
 	done                              *kfd.Signal
 	bandwidth, peak, rollback, repack *kfd.Kernel
+	fp16Panel                         *kfd.Kernel
 	forward, blit, geometry           *kfd.Kernel
 	contextKV, propose                *kfd.Kernel
 	shape                             [6]uint64
-	groups                            uint32
+	groups, targetGroups, draftGroups uint32
 }
 
 func OpenGPU() (*GPU, error) {
@@ -40,12 +42,23 @@ func OpenGPU() (*GPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
+	for name, out := range map[string]**kfd.Kernel{"qwen4_forward": &g.forward, "qwen4_geometry": &g.geometry, "qwen4_repack": &g.repack, "qwen4_fp16_panel": &g.fp16Panel, "qwen4_rollback": &g.rollback, "qwen4_bw": &g.bandwidth, "qwen4_peak": &g.peak, "qwen4_draft_context": &g.contextKV, "qwen4_draft_propose": &g.propose} {
 		*out, err = p.KernelWithScratch(name)
 		if err != nil {
 			return nil, err
 		}
 	}
+	// A grid barrier requires every workgroup to be resident. Each 256-thread
+	// block places one wave on each of the four gfx906 SIMDs. Account for all
+	// three register/LDS limits before enabling a second block per CU.
+	residentGroups := func(k *kfd.Kernel) uint32 {
+		if k.GroupSize <= 32<<10 && k.VGPRCount > 0 && k.VGPRCount <= 128 && k.SGPRCount > 0 && k.SGPRCount <= 128 && os.Getenv("QWEN4_SINGLE_BLOCK") == "" {
+			return 2 * g.groups
+		}
+		return g.groups
+	}
+	g.targetGroups = residentGroups(g.forward)
+	g.draftGroups = min(residentGroups(g.contextKV), residentGroups(g.propose))
 	b, err := d.LoadCodeObject(kernels.Blit)
 	if err != nil {
 		return nil, err
@@ -87,13 +100,20 @@ func (g *GPU) copy(src, dst, size uint64) error {
 	return dispatch(g, g.blit, uint32((size+4095)/4096), &arg)
 }
 
+type promptSlot struct{ embedding, engram *kfd.Buffer }
+
 type Engine struct {
-	winners      *kfd.Buffer
-	deviceGreedy bool
-	Progress     func(int, int, time.Duration)
-	verifyLog    uint64
-	prefix       prefixCache
-	trace        *kfd.Buffer
+	promptSlots                             [2]promptSlot
+	deviceTrace, deviceRoutes, deviceLogits *kfd.Buffer
+	routeFile                               *os.File
+	routeBuffer                             *kfd.Buffer
+	routeWriter                             *json.Encoder
+	winners                                 *kfd.Buffer
+	deviceGreedy                            bool
+	Progress                                func(int, int, time.Duration)
+	verifyLog                               uint64
+	prefix                                  prefixCache
+	trace                                   *kfd.Buffer
 	*GPU
 	Model                     *Pack
 	args                      runArgs
@@ -111,6 +131,9 @@ type Engine struct {
 }
 
 func (e *Engine) Close() error {
+	if e.routeFile != nil {
+		e.routeFile.Close()
+	}
 	if e.embedding != nil {
 		e.embedding.Close()
 	}
@@ -118,6 +141,55 @@ func (e *Engine) Close() error {
 		e.eng.Close()
 	}
 	return e.GPU.Close()
+}
+
+// Match the FP16 channel layout used by the target, draft and vocabulary kernels.
+func panelShift(t Tensor) int32 {
+	if len(t.Shape) == 3 {
+		return 4
+	}
+	n, m := t.Shape[1], t.Shape[0]
+	if m == Vocab {
+		return 2
+	}
+	if n >= 512 && m >= 1024 {
+		return 6
+	}
+	if n >= 1024 && m <= 512 {
+		return 0
+	}
+	if n >= 512 {
+		return 2
+	}
+	return 3
+}
+
+// panelWeight matches the target matrices consumed by linear_panel.
+func panelWeight(key string, t Tensor) bool {
+	if t.File != "tensors.bin" || t.Format != "fp16" {
+		return false
+	}
+	if len(t.Shape) == 3 && (strings.HasSuffix(key, ".experts.gate_up_proj") || strings.HasSuffix(key, ".experts.down_proj")) {
+		return t.Shape[1]%64 == 0 && t.Shape[2]%32 == 0
+	}
+	if len(t.Shape) != 2 || t.Shape[0]%64 != 0 || t.Shape[1]%32 != 0 {
+		return false
+	}
+	if key == "lm_head.weight" {
+		return true
+	}
+	if strings.HasPrefix(key, "draft.") {
+		return strings.HasPrefix(key, "draft.layers.") || key == "draft.fc.weight" || key == "draft.candidate_selector.hidden_projection.weight"
+	}
+	if !strings.HasPrefix(key, "layers.") && !strings.HasPrefix(key, "hyper_connection_mixer.") {
+		return false
+	}
+	for _, suffix := range []string{".input_mix_weight_down.weight", ".input_mix_weight_up.weight", ".ple.key_proj.weight", ".ple.value_proj.weight", ".mlp.gate.weight", ".mlp.shared_expert.gate_proj.weight", ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.down_proj.weight", ".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight", ".linear_attn.out_proj.weight", ".self_attn.q_proj.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".self_attn.o_proj.weight", ".self_attn.indexer.index_qk_proj.weight"} {
+		if strings.HasSuffix(key, suffix) {
+			return true
+		}
+	}
+	return false
 }
 func (e *Engine) loadWeights(dir string) error {
 	f, err := os.Open(filepath.Join(dir, "tensors.bin"))
@@ -171,21 +243,27 @@ func (e *Engine) loadWeights(dir string) error {
 		return err
 	}
 	for key, t := range e.Model.Tensors {
-		if t.Format != "w4g32" {
-			continue
-		}
+		kind := e.repack
 		width := t.Shape[len(t.Shape)-1]
 		rowBytes := uint64(width / 32 * 18)
+		if t.Format != "w4g32" {
+			if !panelWeight(key, t) {
+				continue
+			}
+			kind = e.fp16Panel
+			rowBytes = uint64(width * 2)
+		}
+
 		rows := int(uint64(t.Size) / rowBytes)
 		chunk := int(scratch.Size/rowBytes) / 64 * 64
 		for first := 0; first < rows; first += chunk {
 			count := min(chunk, rows-first)
 			addr := e.addr[key] + uint64(first)*rowBytes
 			args := struct {
-				Src, Dst    uint64
-				Rows, Width int32
-			}{addr, scratch.VA, int32(count), int32(width)}
-			if err = dispatch(e.GPU, e.repack, e.groups*16, &args); err != nil {
+				Src, Dst           uint64
+				Rows, Width, Shift int32
+			}{addr, scratch.VA, int32(count), int32(width), panelShift(t)}
+			if err = dispatch(e.GPU, kind, e.groups*16, &args); err != nil {
 				return err
 			}
 			if err = e.copy(scratch.VA, addr, uint64(count)*rowBytes); err != nil {
@@ -197,17 +275,24 @@ func (e *Engine) loadWeights(dir string) error {
 }
 
 func (e *Engine) descriptor(words []uint64) (uint64, error) {
-	b, err := e.d.Alloc(uint64(len(words)*8), kfd.GTT)
+	length := uint64(len(words) * 8)
+	if length > e.staging.Size {
+		return 0, fmt.Errorf("device descriptor exceeds staging capacity")
+	}
+	b, err := e.d.Alloc(length, kfd.VRAM)
 	if err != nil {
 		return 0, err
 	}
 	for j, v := range words {
-		binary.LittleEndian.PutUint64(b.Bytes()[8*j:], v)
+		binary.LittleEndian.PutUint64(e.staging.Bytes()[8*j:], v)
+	}
+	if err = e.copy(e.staging.VA, b.VA, length); err != nil {
+		return 0, err
 	}
 	return b.VA, nil
 }
 func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
-	if tile < 8 || tile > 512 || capacity < tile || capacity > MaxContext {
+	if tile < 8 || tile > 2048 || capacity < tile || capacity > MaxContext {
 		return nil, fmt.Errorf("invalid tile or context capacity")
 	}
 	p, err := ReadPack(dir)
@@ -301,16 +386,29 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	e.args.Barrier = alloc(4096, kfd.VRAM).VA
 	e.emb = alloc(uint64(tile*Hidden*2), kfd.GTT)
 	e.ple = alloc(uint64(tile*Hidden*2), kfd.GTT)
+	e.promptSlots = [2]promptSlot{{e.emb, e.ple}, {alloc(uint64(tile*Hidden*2), kfd.GTT), alloc(uint64(tile*Hidden*2), kfd.GTT)}}
 	e.winners = alloc(4096, kfd.GTT)
 	e.output = alloc(uint64(8*Vocab*4), kfd.GTT)
 	e.args.Embedding = e.emb.VA
 	e.args.PLE = e.ple.VA
-	e.args.Logits = e.output.VA
-	e.args.Scores = alloc(uint64(tile*stride*4), kfd.VRAM).VA
+	e.deviceLogits = alloc(uint64(8*Vocab*4), kfd.VRAM)
+	e.args.Logits = e.deviceLogits.VA
+	e.args.Scores = alloc(uint64(min(tile, 256)*stride*4), kfd.VRAM).VA
 	e.args.Selected = alloc(uint64(tile*512*4), kfd.VRAM).VA
 	if os.Getenv("QWEN4_PROFILE") != "" {
-		e.trace = alloc(4096, kfd.GTT)
-		e.args.Ticks = e.trace.VA
+		e.trace = alloc(8192, kfd.GTT)
+		e.deviceTrace = alloc(8192, kfd.VRAM)
+		e.args.Ticks = e.deviceTrace.VA
+	}
+	if name := os.Getenv("QWEN4_ROUTE_TRACE"); name != "" {
+		e.routeFile, err = os.Create(name)
+		if err != nil {
+			return nil, err
+		}
+		e.routeWriter = json.NewEncoder(e.routeFile)
+		e.routeBuffer = alloc(uint64(tile*40*8), kfd.GTT)
+		e.deviceRoutes = alloc(uint64(tile*40*8), kfd.VRAM)
+		e.args.Routes = e.deviceRoutes.VA
 	}
 	e.args.End = 40
 	e.args.Capacity = int32(capacity)
@@ -318,8 +416,8 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	if allocationErr != nil {
 		return nil, allocationErr
 	}
-	clear(e.staging.Bytes()[:16])
-	if err = e.copy(e.staging.VA, e.args.Barrier, 16); err != nil {
+	clear(e.staging.Bytes()[:4096])
+	if err = e.copy(e.staging.VA, e.args.Barrier, 4096); err != nil {
 		return nil, err
 	}
 	if err = e.initDraft(); err != nil {
@@ -328,13 +426,13 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	ok = true
 	return e, nil
 }
-func (e *Engine) stage(ids []int32) (History, error) {
-	h, err := e.eng.Gather(e.History, ids, e.ple.Bytes())
+func (e *Engine) stage(h History, ids []int32, slot promptSlot) (History, error) {
+	h, err := e.eng.Gather(h, ids, slot.engram.Bytes())
 	if err != nil {
 		return h, err
 	}
 	for i, id := range ids {
-		dst := e.emb.Bytes()[i*Hidden*2 : (i+1)*Hidden*2]
+		dst := slot.embedding.Bytes()[i*Hidden*2 : (i+1)*Hidden*2]
 		n, err := e.embedding.ReadAt(dst, int64(id)*Hidden*2)
 		if err != nil {
 			return h, err
@@ -346,15 +444,21 @@ func (e *Engine) stage(ids []int32) (History, error) {
 	return h, nil
 }
 func (e *Engine) target(ids []int32, logits int) error {
-	n := len(ids)
-	if n < 1 || n > e.tile || logits < 0 || logits > min(n, 8) || e.Position+n > int(e.args.Capacity) {
-		return fmt.Errorf("target tile out of bounds at %d (%d rows, %d logits)", e.Position, n, logits)
-	}
-	h, err := e.stage(ids)
+	slot := e.promptSlots[0]
+	h, err := e.stage(e.History, ids, slot)
 	if err != nil {
 		return err
 	}
+	return e.targetStaged(len(ids), logits, h, slot)
+}
+func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
+	if n < 1 || n > e.tile || logits < 0 || logits > min(n, 8) || e.Position+n > int(e.args.Capacity) {
+		return fmt.Errorf("target tile out of bounds at %d (%d rows, %d logits)", e.Position, n, logits)
+	}
+	var err error
 	arg := e.args
+	arg.Embedding = slot.embedding.VA
+	arg.PLE = slot.engram.VA
 	arg.Start = int32(e.Position)
 	arg.Count = int32(n)
 	arg.LogitFrom = int32(n - logits)
@@ -365,11 +469,43 @@ func (e *Engine) target(ids []int32, logits int) error {
 		arg.Verify = e.verifyLog
 	}
 	begin := time.Now()
-	if err = dispatch(e.GPU, e.forward, e.groups, &arg); err != nil {
+	if err = dispatch(e.GPU, e.forward, e.targetGroups, &arg); err != nil {
 		return err
 	}
 	if e.trace != nil && (e.Position < e.tile*2 || n <= 8 || e.Position%8192 == 0) {
-		e.reportTrace(n, time.Since(begin))
+		wall := time.Since(begin)
+		if err = e.copy(e.deviceTrace.VA, e.trace.VA, 8192); err != nil {
+			return err
+		}
+		e.reportTrace(n, wall)
+	}
+	if logits > 0 && !e.deviceGreedy {
+		if err = e.copy(e.deviceLogits.VA, e.output.VA, uint64(logits*Vocab*4)); err != nil {
+			return err
+		}
+	}
+	if e.routeWriter != nil {
+		if err = e.copy(e.deviceRoutes.VA, e.routeBuffer.VA, uint64(n*40*8)); err != nil {
+			return err
+		}
+		ids := e.routeBuffer.Bytes()
+		var counts [40]int
+		for layer := range counts {
+			var seen [256]bool
+			for _, id := range ids[layer*n*8 : (layer+1)*n*8] {
+				if !seen[id] {
+					counts[layer]++
+					seen[id] = true
+				}
+			}
+		}
+		if err = e.routeWriter.Encode(struct {
+			Event                     string
+			Position, Rows, LogitRows int
+			Distinct                  [40]int
+		}{"target", e.Position, n, logits, counts}); err != nil {
+			return err
+		}
 	}
 	e.Position += n
 	e.History = h
@@ -377,11 +513,23 @@ func (e *Engine) target(ids []int32, logits int) error {
 }
 
 func (e *Engine) reportTrace(rows int, wall time.Duration) {
-	times := unsafe.Slice((*uint64)(e.trace.Ptr()), 240)
+	times := unsafe.Slice((*uint64)(e.trace.Ptr()), 440)
 	var hc, gdn, qsa, fp, w4 uint64
+	var stages [2][5]uint64
 	for i := 0; i < 40; i++ {
 		t := times[i*6 : i*6+6]
 		hc += t[1] - t[0] + t[3] - t[2] + t[5] - t[4]
+		family := 0
+		if i%4 == 3 {
+			family = 1
+		}
+		start := t[1]
+		for j := 0; j < 4; j++ {
+			next := times[240+i*4+j]
+			stages[family][j] += next - start
+			start = next
+		}
+		stages[family][4] += t[2] - start
 		if i%4 == 3 {
 			qsa += t[2] - t[1]
 		} else {
@@ -393,7 +541,7 @@ func (e *Engine) reportTrace(rows int, wall time.Duration) {
 			w4 += t[4] - t[3]
 		}
 	}
-	fmt.Fprintf(os.Stderr, "target start=%d rows=%d wall=%s ticks hc=%d gdn=%d qsa=%d fp16_moe=%d w4_moe=%d\n", e.Position, rows, wall, hc, gdn, qsa, fp, w4)
+	fmt.Fprintf(os.Stderr, "target start=%d rows=%d wall=%s ticks hc=%d gdn=%d qsa=%d fp16_moe=%d w4_moe=%d gdn_stages=%v qsa_stages=%v\n", e.Position, rows, wall, hc, gdn, qsa, fp, w4, stages[0], stages[1])
 }
 
 type MemoryStats struct {

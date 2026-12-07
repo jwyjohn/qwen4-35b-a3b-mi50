@@ -15,6 +15,8 @@ type Kernel struct {
 	KernargSize uint32
 	GroupSize   uint32
 	PrivateSize uint32
+	VGPRCount   uint32
+	SGPRCount   uint32
 	hidden      []hiddenArg
 }
 
@@ -215,6 +217,8 @@ func parseKernels(v any) (map[string]*Kernel, error) {
 			KernargSize: uint32(mpUint(m[".kernarg_segment_size"])),
 			GroupSize:   uint32(mpUint(m[".group_segment_fixed_size"])),
 			PrivateSize: uint32(mpUint(m[".private_segment_fixed_size"])),
+			VGPRCount:   uint32(mpUint(m[".vgpr_count"])),
+			SGPRCount:   uint32(mpUint(m[".sgpr_count"])),
 		}
 		args, _ := m[".args"].([]any)
 		for _, a := range args {

@@ -1,57 +1,67 @@
 #pragma once
-#include "common.h"
+#include "panels.h"
 namespace q4 {
-// Keep seven draft or eight verifier rows in registers while reading a single
-// vocabulary row. Each wave returns its local greedy winner if requested.
-template <int Width>
+// Read the shared vocabulary matrix once for a target or draft block. Four
+// vocabulary rows share one wave. The greedy path reduces the scores in VRAM.
+template <int Width, bool Greedy>
 __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f,
                           uint32_t &e) {
-  for (int i = tid(); i < rows * D / 2; i += nt()) {
-    int t = i / (D / 2), k = i % (D / 2);
-    reinterpret_cast<uint32_t *>(r[t].mix)[k] = halfPair(r[t].x[k * 2], r[t].x[k * 2 + 1]);
-  }
-  sync(f, e);
+  constexpr int cols = 4;
+  const uint4 *x[Width];
   float best[Width];
   int ids[Width];
+#pragma unroll
   for (int t = 0; t < Width; t++) {
+    x[t] = reinterpret_cast<const uint4 *>(r[min(t, rows - 1)].panelInput);
     best[t] = -INFINITY;
     ids[t] = Vocab;
   }
-  for (int id = wave(); id < Vocab; id += waves()) {
-    float a[Width] = {};
-    for (int k = lane(); k < D / 8; k += 64) {
-      uint4 wa = reinterpret_cast<const uint4 *>(w + size_t(id) * D)[k];
+  for (int group = wave(); group < Vocab / cols; group += waves()) {
+    int id = group * cols + lane() % cols;
+    const uint4 *weights = fp16_panel(w, id, D, 2);
+    float acc[Width] = {};
+#pragma unroll 2
+    for (int k = lane() / cols; k < D / 8; k += 64 / cols) {
+      uint4 wt = weights[k * cols];
 #pragma unroll
       for (int t = 0; t < Width; t++)
-        if (t < rows) {
-          uint4 x = reinterpret_cast<const uint4 *>(r[t].mix)[k];
-          float s = dot2(wa.x, x.x, a[t]);
-          s = dot2(wa.y, x.y, s);
-          s = dot2(wa.z, x.z, s);
-          a[t] = dot2(wa.w, x.w, s);
-        }
+        acc[t] = packed_dot8(wt, x[t][k], acc[t]);
     }
 #pragma unroll
-    for (int t = 0; t < Width; t++)
-      if (t < rows) {
-        float value = sum(a[t]);
-        if (!lane()) {
-          if (winners) {
-            if (value > best[t]) {
-              best[t] = value;
-              ids[t] = id;
-            }
-          } else
-            logits[t * Vocab + id] = value;
+    for (int t = 0; t < Width; t++) {
+      float v = acc[t];
+#pragma unroll
+      for (int shift = 32; shift >= cols; shift /= 2)
+        v += __shfl_down(v, shift);
+      if (lane() < cols) {
+        if constexpr (Greedy) {
+          if (v > best[t]) {
+            best[t] = v;
+            ids[t] = id;
+          }
+        } else if (t < rows)
+          logits[t * Vocab + id] = v;
+      }
+    }
+  }
+  if constexpr (Greedy) {
+#pragma unroll
+    for (int t = 0; t < Width; t++) {
+      float v = best[t];
+      int id = ids[t];
+      for (int k = cols / 2; k; k /= 2) {
+        float v2 = __shfl_down(v, k);
+        int id2 = __shfl_down(id, k);
+        if (v2 > v || (v2 == v && id2 < id)) {
+          v = v2;
+          id = id2;
         }
       }
-  }
-  if (winners) {
-    if (!lane())
-      for (int t = 0; t < rows; t++) {
-        r[t].a[wave()] = best[t];
-        r[t].b[wave()] = float(ids[t]);
+      if (!lane() && t < rows) {
+        r[t].a[wave()] = v;
+        r[t].b[wave()] = float(id);
       }
+    }
     sync(f, e);
     for (int t = wave(); t < rows; t += waves()) {
       float v = -INFINITY;
@@ -64,22 +74,29 @@ __device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winn
           id = token;
         }
       }
-      float maxScore = maxval(v);
-      if (v != maxScore)
+      if (v != maxval(v))
         id = Vocab;
-      for (int s = 32; s; s /= 2)
-        id = min(id, __shfl_down(id, s));
+      for (int k = 32; k; k /= 2)
+        id = min(id, __shfl_down(id, k));
       if (!lane())
         winners[t] = id;
     }
   }
 }
+template <int Width>
+__device__ void head_dispatch(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f,
+                              uint32_t &e) {
+  if (winners)
+    head_rows<Width, true>(w, r, n, logits, winners, f, e);
+  else
+    head_rows<Width, false>(w, r, n, logits, nullptr, f, e);
+}
 __device__ void head(const H *w, Row *r, int n, float *logits, int *winners, uint32_t *f, uint32_t &e) {
   if (n == 1)
-    head_rows<1>(w, r, n, logits, winners, f, e);
+    head_dispatch<1>(w, r, n, logits, winners, f, e);
   else if (n == 7)
-    head_rows<7>(w, r, n, logits, winners, f, e);
+    head_dispatch<7>(w, r, n, logits, winners, f, e);
   else
-    head_rows<8>(w, r, n, logits, winners, f, e);
+    head_dispatch<8>(w, r, n, logits, winners, f, e);
 }
 } // namespace q4

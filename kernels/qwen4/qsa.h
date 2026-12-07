@@ -1,5 +1,8 @@
 #pragma once
 #include "common.h"
+#include "index_scores.h"
+#include "sparse_attention.h"
+#include "topk.h"
 namespace q4 {
 __device__ void rope(float *p, int dim, int pos) {
   for (int i = lane(); i < dim / 2; i += 64) {
@@ -19,8 +22,9 @@ __device__ void norm_head(float *p, const H *w, int d) {
     p[j] = fp16(p[j] * inv * (1.f + __half2float(w[j])));
 }
 __device__ void select_blocks(Run &run) {
-  __shared__ int histogram[256], equalPrefix[256], rank;
-  __shared__ unsigned prefix;
+  int *histogram = reinterpret_cast<int *>(workgroup_scratch()), *equalPrefix = histogram + 256;
+  int &rank = equalPrefix[256];
+  unsigned &prefix = workgroup_scratch()[513];
   for (int t = blockIdx.x; t < run.count; t += gridDim.x) {
     int groups = (run.start + t + 1) / 4;
     if (groups <= 512)
@@ -83,56 +87,17 @@ __device__ void select_blocks(Run &run) {
     __syncthreads();
   }
 }
-// Tile queries and compressed keys together. Four dot products share one key
-// load. Causal visibility is checked before the corresponding score is stored.
-__device__ void tiled_index_scores(Run &run, const H *keys, int groups) {
-  __shared__ uint32_t keyTile[16][65], queryTile[16][4][65];
-  int lid = threadIdx.x, q = lid / 16, g = lid % 16, blocks = (groups + 15) / 16;
-  for (int tile = blockIdx.x; tile < blocks * ((run.count + 15) / 16); tile += gridDim.x) {
-    int t0 = tile / blocks * 16, g0 = tile % blocks * 16;
-    if (g0 >= (run.start + min(t0 + 16, run.count)) / 4)
-      continue;
-    for (int j = lid; j < 16 * 64; j += 256) {
-      int b = j / 64, k = j % 64;
-      keyTile[b][k] =
-          g0 + b < groups ? reinterpret_cast<const uint32_t *>(keys + size_t(g0 + b) * 128)[k] : 0;
-    }
-    for (int j = lid; j < 16 * 4 * 64; j += 256) {
-      int t = j / 256, h = (j / 64) % 4, k = j % 64;
-      if (t0 + t < run.count) {
-        float *p = run.r[t0 + t].idx + h * 128 + 2 * k;
-        queryTile[t][h][k] = halfPair(p[0], p[1]);
-      } else
-        queryTile[t][h][k] = 0;
-    }
-    __syncthreads();
-    if (t0 + q < run.count && g0 + g < (run.start + t0 + q + 1) / 4) {
-      float acc[4] = {};
-#pragma unroll 8
-      for (int k = 0; k < 64; k++) {
-        uint32_t b = keyTile[g][k];
-#pragma unroll
-        for (int h = 0; h < 4; h++)
-          acc[h] = dot2(b, queryTile[q][h][k], acc[h]);
-      }
-      float v = 0;
-      for (int h = 0; h < 4; h++)
-        v += fmaxf(0, acc[h]);
-      run.scores[size_t(t0 + q) * run.scoreStride + g0 + g] = v;
-    }
-    __syncthreads();
-  }
-}
 __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
   int n = run.count;
   Row *r = run.r;
   auto f = run.barrier;
   QCache cache = run.cache->q[layer / 4];
-  linear(l.w[AQ], r->x, r->a, D, 8192, n);
-  linear(l.w[AK], r->x, r->b, D, 512, n);
-  linear(l.w[AV], r->x, r->c, D, 512, n);
-  linear(l.w[IDX], r->x, r->idx, D, 640, n);
+  linear_panel<D, 8192>(l.w[AQ], r->panelInput, r->a, n);
+  linear_panel<D, 512>(l.w[AK], r->panelInput, r->b, n);
+  linear_panel<D, 512>(l.w[AV], r->panelInput, r->c, n);
+  linear_panel<D, 640>(l.w[IDX], r->panelInput, r->idx, n);
   sync(f, epoch);
+  mark_stage(run, layer, 0);
   for (int i = wave(); i < n * 16; i += waves()) {
     int t = i / 16;
     float *q = r[t].a + (i % 16) * 512;
@@ -196,64 +161,37 @@ __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
     for (int i = tid(); i < n * 128; i += nt())
       run.verify[i / 128].tail[layer / 4][i % 128] = r[i / 128].idx[512 + i % 128];
   }
-  if (endGroup > 512) {
-    if (n >= 16)
-      tiled_index_scores(run, cache.index, endGroup);
+  mark_stage(run, layer, 1);
+  // Reuse the score buffer across windows. Each row keeps its selected keys.
+  for (int offset = 0; offset < n; offset += 256) {
+    Run window = run;
+    window.r += offset;
+    window.start += offset;
+    window.count = min(256, n - offset);
+    window.selected += offset * 512;
+    int groups = (window.start + window.count) / 4;
+    if (groups <= 512)
+      continue;
+    if (window.count >= 16)
+      tiled_index_scores(window, cache.index, groups);
     else
-      for (int64_t i = wave(); i < int64_t(n) * endGroup; i += waves()) {
-        int t = i / endGroup, g = i % endGroup;
-        if (g >= (run.start + t + 1) / 4)
-          continue;
-        const H *k = cache.index + size_t(g) * 128;
-        float v = 0;
-        for (int h = 0; h < 4; h++)
-          v += fmaxf(0, dot(k, r[t].idx + h * 128, 128));
-        if (!lane())
-          run.scores[size_t(t) * run.scoreStride + g] = v;
-      }
+      short_index_scores(window, cache.index, groups);
     sync(f, epoch);
-    select_blocks(run);
+    if (run.ticks && !tid())
+      run.ticks[400 + layer] = __builtin_amdgcn_s_memrealtime();
+    if (groups >= 4096)
+      distributed_topk(window, epoch);
+    else
+      select_blocks(window);
     sync(f, epoch);
   }
-  int shards = n < 16 && run.start + n > 32 ? 6 : 1;
-  for (int i = wave(); i < n * 16 * shards; i += waves()) {
-    int t = i / (16 * shards), h = (i / shards) % 16, part = i % shards, pos = run.start + t,
-        groups = (pos + 1) / 4;
-    int full = min(groups, 512) * 4, len = full + (pos + 1) % 4, off = (h / 8) * 256 + lane();
-    float acc[4] = {}, q[4];
-    float best = -INFINITY, total = 0;
-    for (int j = 0; j < 4; j++)
-      q[j] = r[t].a[h * 512 + lane() + 64 * j];
-    for (int j = len * part / shards; j < len * (part + 1) / shards; j++) {
-      int k =
-          j >= full ? groups * 4 + j - full : (groups <= 512 ? j : 4 * run.selected[t * 512 + j / 4] + j % 4);
-      size_t base = size_t(k) * 1024 + off;
-      float d = 0;
-      for (int c = 0; c < 4; c++)
-        d += q[c] * float(cache.kv[base + c * 64]) * __half2float(cache.scales[(base + c * 64) / 64]);
-      d = sum(d) / 16;
-      float m = fmaxf(best, d), old = expf(best - m), add = expf(d - m);
-      total = total * old + add;
-      best = m;
-      for (int c = 0; c < 4; c++)
-        acc[c] = acc[c] * old + add * float(cache.kv[base + 512 + c * 64]) *
-                                    __half2float(cache.scales[(base + 512 + c * 64) / 64]);
-    }
-    if (shards == 1) {
-      for (int j = 0; j < 4; j++) {
-        int c = lane() + 64 * j;
-        r[t].y[h * 256 + c] = fp16(acc[j] / total * sig(r[t].a[h * 512 + 256 + c]));
-      }
-    } else {
-      float *p = r[t].partial + (h * 6 + part) * 258;
-      for (int j = 0; j < 4; j++)
-        p[lane() + 64 * j] = acc[j];
-      if (!lane()) {
-        p[256] = best;
-        p[257] = total;
-      }
-    }
-  }
+  mark_stage(run, layer, 2);
+  // Keep the same six partials for the serial target and for every verifier width.
+  int shards = n < 16 ? 6 : 1;
+  if (shards == 6)
+    grouped_attention<6>(run, cache);
+  else
+    grouped_attention<1>(run, cache);
   if (shards != 1) {
     sync(f, epoch);
     for (int i = wave(); i < n * 16; i += waves()) {
@@ -275,8 +213,11 @@ __device__ void qsa(const Layer &l, Run &run, int layer, uint32_t &epoch) {
       }
     }
   }
+
   sync(f, epoch);
-  linear(l.w[AO], r->y, r->result, 4096, D, n);
+  mark_stage(run, layer, 3);
+  pack_input(r->y, r->panelInput, 4096, n, f, epoch);
+  linear_panel<4096, D>(l.w[AO], r->panelInput, r->result, n);
   sync(f, epoch);
 }
 } // namespace q4

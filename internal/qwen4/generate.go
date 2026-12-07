@@ -60,7 +60,15 @@ func (e *Engine) initDraft() error {
 	if os.Getenv("QWEN4_DRAFT_TRACE") != "" {
 		e.candidates.Bytes()[64] = 1
 	}
-	e.Draft = draftArgs{Model: model, Rows: e.args.Rows, Barrier: e.args.Barrier, KV: kv.VA, Scales: scales.VA, Embedding: e.emb.VA, Logits: lg.VA, IDs: e.candidates.VA}
+	flags, err := e.d.Alloc(4096, kfd.VRAM)
+	if err != nil {
+		return err
+	}
+	clear(e.staging.Bytes()[:4096])
+	if err = e.copy(e.staging.VA, flags.VA, 4096); err != nil {
+		return err
+	}
+	e.Draft = draftArgs{Model: model, Rows: e.args.Rows, Barrier: flags.VA, KV: kv.VA, Scales: scales.VA, Embedding: e.emb.VA, Logits: lg.VA, IDs: e.candidates.VA}
 	return nil
 }
 func (e *Engine) install(start, from, count int) error {
@@ -71,7 +79,7 @@ func (e *Engine) install(start, from, count int) error {
 	a.Start = int32(start + from)
 	a.Count = int32(count)
 	a.Rows += uint64(from) * e.shape[0]
-	return dispatch(e.GPU, e.contextKV, e.groups, &a)
+	return dispatch(e.GPU, e.contextKV, e.draftGroups, &a)
 }
 func (e *Engine) draft(anchor int32) ([]int32, error) {
 	// Only the anchor has a different embedding. Seven mask slots share one disk read.
@@ -88,7 +96,7 @@ func (e *Engine) draft(anchor int32) ([]int32, error) {
 	a.Start = int32(e.Position)
 	a.Count = 8
 	a.Anchor = anchor
-	if err := dispatch(e.GPU, e.propose, e.groups, &a); err != nil {
+	if err := dispatch(e.GPU, e.propose, e.draftGroups, &a); err != nil {
 		return nil, err
 	}
 	ids := unsafe.Slice((*int32)(e.candidates.Ptr()), 8)
@@ -99,6 +107,37 @@ func (e *Engine) draft(anchor int32) ([]int32, error) {
 		}
 	}
 	return out, nil
+}
+
+// The GPU records seven sets of candidates and the best successor for each
+// possible predecessor. A correction can reuse that path inside this request.
+type draftLattice struct {
+	tokens [7][16]int32
+	edges  [7][16]int32
+}
+
+func (l *draftLattice) continuation(offset int, anchor int32) []int32 {
+	// Keep at least four new proposals to amortize the target weight read.
+	if offset < 1 || offset > 3 {
+		return nil
+	}
+	rank := slices.Index(l.tokens[offset-1][:], anchor)
+	if rank < 0 {
+		return nil
+	}
+	ids := []int32{anchor}
+	for t := offset; t < len(l.tokens); t++ {
+		rank = int(l.edges[t][rank])
+		if rank < 0 || rank >= 16 {
+			return nil
+		}
+		id := l.tokens[t][rank]
+		if id < 0 || id >= Vocab {
+			return nil
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 const draftKVBytes = 5 * 2048 * 512
@@ -173,6 +212,70 @@ func (e *Engine) logits(row int) []float32 {
 	return unsafe.Slice((*float32)(e.output.Ptr()), 8*Vocab)[row*Vocab : (row+1)*Vocab]
 }
 
+// The disk worker stages the next prompt tile while the GPU processes the
+// current tile. It owns the host row cache. Join it on every return path.
+func (e *Engine) prefill(prompt []int32, start int, spec bool, res *model.Result, started time.Time) error {
+	if start == len(prompt) {
+		return nil
+	}
+	type prepared struct {
+		history History
+		err     error
+	}
+	ready := make(chan prepared, 1)
+	slot := 0
+	n := min(e.tile, len(prompt)-start)
+	history, err := e.stage(e.History, prompt[start:start+n], e.promptSlots[slot])
+	if err != nil {
+		return err
+	}
+	pending := false
+	defer func() {
+		if pending {
+			<-ready
+		}
+	}()
+	for {
+		next := start + n
+		nextCount := min(e.tile, len(prompt)-next)
+		if nextCount > 0 {
+			pending = true
+			go func(h History, ids []int32, buf promptSlot) {
+				final, err := e.stage(h, ids, buf)
+				ready <- prepared{final, err}
+			}(history, prompt[next:next+nextCount], e.promptSlots[1-slot])
+		}
+		score := 0
+		if next == len(prompt) {
+			score = 1
+		}
+		if err = e.targetStaged(n, score, history, e.promptSlots[slot]); err != nil {
+			return err
+		}
+		if spec {
+			from := max(0, len(prompt)-2048-start)
+			if from < n {
+				if err = e.install(start, from, n-from); err != nil {
+					return err
+				}
+				res.DraftWindowRows += n - from
+			}
+		}
+		if e.Progress != nil && (next/8192 != start/8192 || next == len(prompt)) {
+			e.Progress(next, len(prompt), time.Since(started))
+		}
+		if !pending {
+			return nil
+		}
+		tile := <-ready
+		pending = false
+		if tile.err != nil {
+			return tile.err
+		}
+		start, n, slot, history = next, nextCount, 1-slot, tile.history
+	}
+}
+
 func (e *Engine) Generate(req *model.Request, emit func(model.Step) bool) (*model.Result, error) {
 	return e.generate(req, emit, true)
 }
@@ -185,6 +288,15 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 	}
 	e.deviceGreedy = false
 	res := &model.Result{PromptTokens: len(req.Prompt)}
+	if e.routeWriter != nil {
+		if err := e.routeWriter.Encode(struct {
+			Event                   string
+			Speculative             bool
+			PromptTokens, MaxTokens int
+		}{"begin", spec, len(req.Prompt), req.MaxTokens}); err != nil {
+			return nil, err
+		}
+	}
 	seed := rand.Uint64()
 	if req.Seed != nil {
 		seed = *req.Seed
@@ -200,28 +312,8 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 	if hit < len(req.Prompt) {
 		e.prefix.ids = nil
 	}
-	for start := hit; start < len(req.Prompt); {
-		n := min(e.tile, len(req.Prompt)-start)
-		score := 0
-		if start+n == len(req.Prompt) {
-			score = 1
-		}
-		if err := e.target(req.Prompt[start:start+n], score); err != nil {
-			return nil, err
-		}
-		if spec {
-			from := max(0, len(req.Prompt)-2048-start)
-			if from < n {
-				if err := e.install(start, from, n-from); err != nil {
-					return nil, err
-				}
-				res.DraftWindowRows += n - from
-			}
-		}
-		start += n
-		if e.Progress != nil && (start/8192 != (start-n)/8192 || start == len(req.Prompt)) {
-			e.Progress(start, len(req.Prompt), time.Since(started))
-		}
+	if err = e.prefill(req.Prompt, hit, spec, res, started); err != nil {
+		return nil, err
 	}
 	if hit < len(req.Prompt) {
 		if err = e.rememberPrompt(req, spec); err != nil {
@@ -246,6 +338,10 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			return model.Step{}, fmt.Errorf("nonfinite target logits at %d", e.Position)
 		}
 		if res.Output < req.MinTokens {
+			if !req.IgnoreEOS {
+				lg[248044] = float32(math.Inf(-1))
+				lg[248046] = float32(math.Inf(-1))
+			}
 			for id := range req.StopTokens {
 				if id >= 0 && id < Vocab {
 					lg[id] = float32(math.Inf(-1))
@@ -280,26 +376,44 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 	more := deliver(first)
 	tick := time.Now()
 	anchor := first.Token
+	latticeStart := -1
+	lattice := (*draftLattice)(unsafe.Pointer(uintptr(e.candidates.VA + 80*4)))
+	var draftWall, verifyWall, restoreWall, contextWall time.Duration
 	for more {
 		start, h := e.Position, e.History
+		stageStart := time.Now()
 		ids := []int32{anchor}
+		fresh := false
 		if spec && req.MaxTokens-res.Output > 1 {
-			ids, err = e.draft(anchor)
-			if err != nil {
-				return nil, err
+			var path []int32
+			if latticeStart >= 0 {
+				path = lattice.continuation(start-latticeStart, anchor)
 			}
-			ids = ids[:min(8, req.MaxTokens-res.Output)]
+			if len(path) != 0 {
+				res.DraftLatticeHits++
+			} else {
+				path, err = e.draft(anchor)
+				if err != nil {
+					return nil, err
+				}
+				res.DraftLatticeBuilds++
+				latticeStart, fresh = start, true
+			}
+			ids = path[:min(len(path), req.MaxTokens-res.Output)]
 			if err = e.copy(e.recurrent.VA, e.backup.VA, e.recurrentBytes); err != nil {
 				return nil, err
 			}
 			res.Rounds++
 			res.Verified += len(ids) - 1
 		}
+		draftWall += time.Since(stageStart)
+		stageStart = time.Now()
 		p := &req.Params
 		e.deviceGreedy = p.Greedy() && req.Logprobs < 0 && res.Output >= req.MinTokens && len(p.LogitBias) == 0 && len(p.AllowedTokens) == 0 && (p.RepetitionPenalty == 0 || p.RepetitionPenalty == 1) && p.FrequencyPenalty == 0 && p.PresencePenalty == 0
 		if err = e.target(ids, len(ids)); err != nil {
 			return nil, err
 		}
+		verifyWall += time.Since(stageStart)
 		acceptedInputs := 0
 		for j := range ids {
 			st, err := choose(j)
@@ -317,7 +431,17 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 				break
 			}
 		}
+		if e.routeWriter != nil {
+			if err = e.routeWriter.Encode(struct {
+				Event                                             string
+				Position, VerifiedInputs, AdmittedInputs, Emitted int
+				FreshDraft                                        bool
+			}{"round", start, len(ids), acceptedInputs, res.Output, fresh}); err != nil {
+				return nil, err
+			}
+		}
 		if more && spec {
+			stageStart = time.Now()
 			if acceptedInputs < len(ids) {
 				args := struct {
 					Cache, Snapshot, Log uint64
@@ -332,11 +456,25 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 					e.History = e.History.advance(int64(id))
 				}
 			}
+			restoreWall += time.Since(stageStart)
+			stageStart = time.Now()
 			if err = e.install(start, 0, acceptedInputs); err != nil {
 				return nil, err
 			}
+			contextWall += time.Since(stageStart)
 		}
 	}
 	res.DecodeTime = time.Since(tick)
+	if e.trace != nil {
+		fmt.Fprintf(os.Stderr, "decode stages draft_snapshot=%s target=%s rollback=%s context=%s\n", draftWall, verifyWall, restoreWall, contextWall)
+	}
+	if e.routeWriter != nil {
+		if err = e.routeWriter.Encode(struct {
+			Event                    string
+			Output, Accepted, Rounds int
+		}{"end", res.Output, res.Accepted, res.Rounds}); err != nil {
+			return nil, err
+		}
+	}
 	return res, nil
 }

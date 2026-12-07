@@ -14,9 +14,9 @@ extern "C" __global__ void qwen4_geometry(uint64_t *out) {
   }
 }
 
-extern "C" __global__ __launch_bounds__(256, 1) void qwen4_forward(Run run) {
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_forward(Run run) {
   Row *r = run.r;
-  uint32_t epoch = __hip_atomic_load(run.barrier + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+  uint32_t epoch = initial_epoch(run.barrier);
   if (run.first == 0) {
     for (int i = tid(); i < run.count * 4 * D; i += nt()) {
       int t = i / (4 * D);
@@ -49,7 +49,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void qwen4_forward(Run run) {
     hc(layer, r, run.count, HN2, true, run.barrier, epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 3] = __builtin_amdgcn_s_memrealtime();
-    moe(layer, r, run.count, i == 0 || i == 6 || i == 7 || i == 22, run.selected, run.barrier, epoch);
+    moe(layer,run,i,epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 4] = __builtin_amdgcn_s_memrealtime();
     inject(r, run.count, run.barrier, epoch);
@@ -136,7 +136,7 @@ extern "C" __global__ void qwen4_rollback(Cache *cache, const H *snapshot, const
 
 // Reorder G32 weights inside each 64-output panel once at load time. A byte
 // holds the same byte lane of two DOT4 operands, one in each nibble.
-extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width) {
+extern "C" __global__ void qwen4_repack(const uint8_t *src, uint8_t *dst, int rows, int width, int) {
   int groups = width / 32;
   for (int i = tid(); i < rows * groups; i += nt()) {
     int out = i / groups, g = i % groups, lane = out % 64;

@@ -55,6 +55,26 @@ func (g *GPU) Calibrate() (map[string]float64, error) {
 		return nil, err
 	}
 	res["HBM_read_GB_s"] = bytes / 1e9 / wall
+	// Measure both directions through the same GTT and VRAM mappings as inference.
+	host, err := g.d.Alloc(32<<20, kfd.GTT)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < len(host.Bytes()); i += 4096 {
+		host.Bytes()[i] = byte(i >> 12)
+	}
+	for _, transfer := range []struct {
+		name     string
+		src, dst uint64
+	}{
+		{"PCIe_H2D_GB_s", host.VA, src.VA}, {"PCIe_D2H_GB_s", src.VA, host.VA},
+	} {
+		seconds, err := measure(func() error { return g.copy(transfer.src, transfer.dst, host.Size) })
+		if err != nil {
+			return nil, err
+		}
+		res[transfer.name] = float64(host.Size) / 1e9 / seconds
+	}
 	for i, key := range []string{"INT8_TOP_s", "FP16_TFLOP_s", "FP32_TFLOP_s"} {
 		p := struct {
 			Out          uint64

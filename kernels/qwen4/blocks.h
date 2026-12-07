@@ -1,28 +1,45 @@
 #pragma once
-#include "experts.h"
+#include "expert_prefill.h"
+#include "gdn_state.h"
 namespace q4 {
 __device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e) {
-  norm(r->res, r->norm, l.w[base], D, 4, n);
+  norm(r->res, r->norm, l.w[base], D, 4, n, true, r->panelInput);
   sync(f, e);
-  linear(l.w[base + 1], r->norm, r->lo, 4 * D, 256, n);
+  control_down(l.w[base + 1], r, n);
   if (inject)
-    linear(l.w[base + 3], r->norm, r->inject, 4 * D, 4, n);
+    small_projection<4 * D, 4>(l.w[base + 3], r->panelInput, r->inject, n);
   sync(f, e);
-  for (int i = tid(); i < n * 256; i += nt())
-    r[i / 256].lo[i % 256] = fp16(silu(.25f * r[i / 256].lo[i % 256]));
+  for (int i = tid(); i < n * 128; i += nt()) {
+    Row &v = r[i / 128];
+    int j = 2 * (i % 128);
+    float lo = 0, hi = 0;
+#pragma unroll
+    for (int p = 0; p < controlSplits; p++) {
+      lo += v.a[p * 256 + j];
+      hi += v.a[p * 256 + j + 1];
+    }
+    float x = fp16(silu(.25f * fp16(lo))), y = fp16(silu(.25f * fp16(hi)));
+    v.panelInput[j / 2] = halfPair(x, y);
+  }
   if (inject)
     for (int i = tid(); i < n * 4; i += nt())
       r[i / 4].inject[i % 4] = fp16(2 * sig(.25f * r[i / 4].inject[i % 4]));
   sync(f, e);
-  linear(l.w[base + 2], r->lo, r->mix, 256, 4 * D, n);
+  linear_panel<256, 4 * D>(l.w[base + 2], r->panelInput, r->mix, n);
   sync(f, e);
-  for (int i = tid(); i < n * D; i += nt()) {
-    Row &a = r[i / D];
-    int k = i % D;
-    float v = 0;
-    for (int s = 0; s < 4; s++)
-      v += a.norm[s * D + k] * sig(a.mix[s * D + k]);
-    a.x[k] = fp16(v * .25f);
+  for (int i = tid(); i < n * (D / 2); i += nt()) {
+    Row &a = r[i / (D / 2)];
+    int k = 2 * (i % (D / 2));
+    float x = 0, y = 0;
+#pragma unroll
+    for (int stream = 0; stream < 4; stream++) {
+      int j = stream * D + k;
+      x += a.norm[j] * sig(a.mix[j]);
+      y += a.norm[j + 1] * sig(a.mix[j + 1]);
+    }
+    a.x[k] = fp16(x * .25f);
+    a.x[k + 1] = fp16(y * .25f);
+    a.panelInput[k / 2] = halfPair(a.x[k], a.x[k + 1]);
   }
   sync(f, e);
 }
@@ -41,8 +58,9 @@ __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
   for (int i = tid(); i < n * D; i += nt())
     r[i / D].x[i % D] = __uint_as_float(uint32_t(run.pleRows[i]) << 16);
   sync(f, e);
-  linear(l.w[PK], r->x, r->a, D, 4 * D, n);
-  linear(l.w[PV], r->x, r->result, D, D, n);
+  pack_input(r->x, r->panelInput, D, n, f, e);
+  linear_panel<D, 4 * D>(l.w[PK], r->panelInput, r->a, n);
+  linear_panel<D, D>(l.w[PV], r->panelInput, r->result, n);
   norm(r->res, r->norm, l.w[PQN], D, 4, n);
   sync(f, e);
   norm(r->a, r->mix, l.w[PKN], D, 4, n);
@@ -78,11 +96,15 @@ __device__ void engram(const Layer &l, Run &run, uint32_t &e) {
   }
   sync(f, e);
 }
-__device__ void moe(const Layer &l, Row *r, int n, bool high, int *plan, uint32_t *f, uint32_t &e) {
-  linear(l.w[ROUTER], r->x, r->route, D, 256, n);
-  linear(l.w[SMIX], r->x, &r->sharedGate, D, 1, n);
-  linear(l.w[SG], r->x, r->sg, D, 512, n);
-  linear(l.w[SU], r->x, r->su, D, 512, n);
+__device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
+  Row *r = run.r;
+  int n = run.count, *plan = run.selected;
+  uint32_t *f = run.barrier;
+  bool high = layer == 0 || layer == 6 || layer == 7 || layer == 22;
+  linear_panel<D, 256>(l.w[ROUTER], r->panelInput, r->route, n);
+  small_projection<D, 1>(l.w[SMIX], r->panelInput, &r->sharedGate, n);
+  linear_panel<D, 512>(l.w[SG], r->panelInput, r->sg, n);
+  linear_panel<D, 512>(l.w[SU], r->panelInput, r->su, n);
   if (!high)
     for (int t = wave(); t < n; t += waves())
       quant(r[t].x, r[t].qx, &r[t].xScale, D);
@@ -122,28 +144,39 @@ __device__ void moe(const Layer &l, Row *r, int n, bool high, int *plan, uint32_
       a.sharedGate = sig(a.sharedGate);
     }
   }
-  for (int i = tid(); i < n * 512; i += nt())
-    r[i / 512].sg[i % 512] = fp16(silu(r[i / 512].sg[i % 512]) * r[i / 512].su[i % 512]);
+  auto sharedInput = reinterpret_cast<uint32_t *>(r->b);
+  for (int i = tid(); i < n * 256; i += nt()) {
+    int t = i / 256, k = (i % 256) * 2;
+    Row &v = r[t];
+    float x = fp16(silu(v.sg[k]) * v.su[k]), y = fp16(silu(v.sg[k + 1]) * v.su[k + 1]);
+    row(sharedInput, t)[k / 2] = halfPair(x, y);
+  }
   sync(f, e);
-  linear(l.w[SD], r->sg, r->so, 512, D, n);
-  if (n >= 32) {
-    group_experts(r, n, plan);
+  if (run.routes)
+    for (int i = tid(); i < n * 8; i += nt())
+      run.routes[layer * n * 8 + i] = uint8_t(r[i / 8].ids[i % 8]);
+  linear_panel<512, D>(l.w[SD], sharedInput, r->so, n);
+  bool wide = n >= (high ? 512 : 192);
+  if (n >= 4) {
+    if (wide)
+      group_experts<16>(r, n, plan);
+    else
+      group_experts<4>(r, n, plan);
     sync(f, e);
   }
-  if (!high)
+  if (run.ticks && !tid())
+    run.ticks[440 + layer * 4] = __builtin_amdgcn_s_memrealtime();
+  if (wide && high)
+    wide_fp16<false>(l.w[GATEUP], r, plan);
+  else if (wide)
+    wide_w4<false>(l.w[GATEUP], r, plan);
+  else if (!high)
     panel_projection<false>(l, r, n, plan);
-  else if (n >= 32)
-    grouped_projection<false, true>(l, r, plan);
   else
-    for (int i = wave(); i < n * 8 * 1024; i += waves()) {
-      Row &a = r[i / (8 * 1024)];
-      int k = (i / 1024) % 8, j = i % 1024, id = a.ids[k];
-      size_t index = (size_t(id) * 1024 + j) * D;
-      float v = dot(l.w[GATEUP] + index, a.x, D);
-      if (!lane())
-        a.gu[k * 1024 + j] = fp16(v);
-    }
+    panel_projection<false, true>(l, r, n, plan);
   sync(f, e);
+  if (run.ticks && !tid())
+    run.ticks[440 + layer * 4 + 1] = __builtin_amdgcn_s_memrealtime();
   for (int i = tid(); i < n * 8 * 512; i += nt()) {
     Row &a = r[i / (8 * 512)];
     int k = (i / 512) % 8, j = i % 512;
@@ -158,19 +191,19 @@ __device__ void moe(const Layer &l, Row *r, int n, bool high, int *plan, uint32_
     }
     sync(f, e);
   }
-  if (!high)
+  if (run.ticks && !tid())
+    run.ticks[440 + layer * 4 + 2] = __builtin_amdgcn_s_memrealtime();
+  if (wide && high) {
+    pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
+    wide_fp16<true>(l.w[DOWN], r, plan);
+  } else if (wide)
+    wide_w4<true>(l.w[DOWN], r, plan);
+  else if (!high)
     panel_projection<true>(l, r, n, plan);
-  else if (n >= 32)
-    grouped_projection<true, true>(l, r, plan);
-  else
-    for (int i = wave(); i < n * 8 * D; i += waves()) {
-      Row &a = r[i / (8 * D)];
-      int k = (i / D) % 8, j = i % D, id = a.ids[k];
-      size_t index = (size_t(id) * D + j) * 512;
-      float v = dot(l.w[DOWN] + index, a.mid + k * 512, 512);
-      if (!lane())
-        a.expert[k * D + j] = fp16(v);
-    }
+  else {
+    pack_input(r->mid, sharedInput, 8 * 512, n, f, e);
+    panel_projection<true, true>(l, r, n, plan);
+  }
   sync(f, e);
   for (int i = tid(); i < n * D; i += nt()) {
     Row &a = r[i / D];
@@ -189,25 +222,30 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   int idx = layer - layer / 4;
   H *conv = run.cache->conv + idx * 3 * 8192;
   H *state = run.cache->gdn + size_t(idx) * 32 * 128 * 128;
-  linear(l.w[GQKV], r->x, r->a, D, 8192, n);
-  linear(l.w[GZ], r->x, r->b, D, 4096, n);
-  linear(l.w[GA], r->x, r->alpha, D, 32, n);
-  linear(l.w[GB], r->x, r->beta, D, 32, n);
+  linear_panel<D, 8192>(l.w[GQKV], r->panelInput, r->a, n);
+  linear_panel<D, 4096>(l.w[GZ], r->panelInput, r->b, n);
+  small_projection<D, 32>(l.w[GA], r->panelInput, r->alpha, n);
+  small_projection<D, 32>(l.w[GB], r->panelInput, r->beta, n);
   sync(f, e);
-  for (int ch = tid(); ch < 8192; ch += nt()) {
-    for (int t = 0; t < n; t++) {
-      int pos = run.start + t;
-      float in = r[t].a[ch], v = in * __half2float(l.w[GCONV][ch * 4 + 3]);
-      for (int k = 0; k < 3; k++) {
-        int p = pos - 3 + k;
-        if (p >= 0)
-          v += __half2float(conv[(p % 3) * 8192 + ch]) * __half2float(l.w[GCONV][ch * 4 + k]);
+  mark_stage(run, layer, 0);
+  // All original QKV rows remain available until the tile finishes. Process
+  // time and channels together. Save the most recent three inputs afterwards.
+  for (int i = tid(); i < n * 8192; i += nt()) {
+    int t = i / 8192, ch = i % 8192;
+    float in = r[t].a[ch];
+    const H *w = l.w[GCONV] + ch * 4;
+    float v = in * __half2float(w[3]);
+#pragma unroll
+    for (int k = 0; k < 3; k++) {
+      int prior = t - 3 + k, pos = run.start + prior;
+      if (pos >= 0) {
+        float x = prior >= 0 ? r[prior].a[ch] : __half2float(conv[(pos % 3) * 8192 + ch]);
+        v += x * __half2float(w[k]);
       }
-      if (run.verify)
-        run.verify[t].conv[idx][ch] = H(in);
-      conv[(pos % 3) * 8192 + ch] = H(in);
-      r[t].a[ch] = fp16(silu(v));
     }
+    r[t].gu[ch] = fp16(silu(v));
+    if (run.verify)
+      run.verify[t].conv[idx][ch] = H(in);
   }
   for (int i = tid(); i < n * 32; i += nt()) {
     Row &a = r[i / 32];
@@ -219,8 +257,12 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
       run.verify[i / 32].alpha[idx][h] = a.alpha[h];
   }
   sync(f, e);
+  for (int i = tid(); i < min(n, 3) * 8192; i += nt()) {
+    int t = n - min(n, 3) + i / 8192, ch = i % 8192;
+    conv[((run.start + t) % 3) * 8192 + ch] = H(r[t].a[ch]);
+  }
   for (int i = wave(); i < n * 32; i += waves()) {
-    float *p = r[i / 32].a + (i % 32) * 128;
+    float *p = r[i / 32].gu + (i % 32) * 128;
     float v = 0;
     for (int j = lane(); j < 128; j += 64)
       v = fmaf(p[j], p[j], v);
@@ -232,30 +274,10 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     }
   }
   sync(f, e);
-  // One wave owns one column of the recurrent matrix. All tokens reuse that state.
-  for (int col = wave(); col < 32 * 128; col += waves()) {
-    int h = col / 128, c = col % 128, j = lane();
-    H *s = state + size_t(h * 128 + c) * 128;
-    float x = run.start ? __half2float(s[j]) : 0, y = run.start ? __half2float(s[j + 64]) : 0;
-    for (int t = 0; t < n; t++) {
-      Row &a = r[t];
-      float *k = a.a + 2048 + (h / 2) * 128, *q = a.a + (h / 2) * 128;
-      x *= a.alpha[h];
-      y *= a.alpha[h];
-      float pred = sum(x * k[j] + y * k[j + 64]);
-      float d = (a.a[4096 + col] - pred) * a.beta[h];
-      if (run.verify && !j)
-        run.verify[t].delta[idx][col] = d;
-      x = fp16(fmaf(d, k[j], x));
-      y = fp16(fmaf(d, k[j + 64], y));
-      float out = sum(x * q[j] + y * q[j + 64]) * rsqrtf(128.f);
-      if (!j)
-        a.c[col] = fp16(out);
-    }
-    s[j] = H(x);
-    s[j + 64] = H(y);
-  }
+  mark_stage(run, layer, 1);
+  gdn_recurrent(run, state, idx);
   sync(f, e);
+  mark_stage(run, layer, 2);
   for (int i = wave(); i < n * 32; i += waves()) {
     Row &a = r[i / 32];
     int head = (i % 32) * 128;
@@ -263,11 +285,14 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     for (int k = lane(); k < 128; k += 64)
       v = fmaf(a.c[head + k], a.c[head + k], v);
     float inv = rsqrtf(sum(v) / 128 + 1e-6f);
-    for (int k = lane(); k < 128; k += 64)
-      a.y[head + k] = fp16(a.c[head + k] * inv * __half2float(l.w[GN][k]) * sig(a.b[head + k]));
+    int k = lane() * 2;
+    float x = fp16(a.c[head + k] * inv * __half2float(l.w[GN][k]) * sig(a.b[head + k]));
+    float y = fp16(a.c[head + k + 1] * inv * __half2float(l.w[GN][k + 1]) * sig(a.b[head + k + 1]));
+    a.panelInput[(head + k) / 2] = halfPair(x, y);
   }
   sync(f, e);
-  linear(l.w[GOUT], r->y, r->result, 4096, D, n);
+  mark_stage(run, layer, 3);
+  linear_panel<4096, D>(l.w[GOUT], r->panelInput, r->result, n);
   sync(f, e);
 }
 } // namespace q4

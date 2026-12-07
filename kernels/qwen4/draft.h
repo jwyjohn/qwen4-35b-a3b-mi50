@@ -1,6 +1,6 @@
 #pragma once
-#include "qsa.h"
 #include "head.h"
+#include "qsa.h"
 namespace q4 {
 enum DraftField {
 #define W(sym, name) sym,
@@ -56,8 +56,8 @@ __device__ void draft_norm_head(float *x, const H *w) {
 __device__ void draft_kv(DraftRun &a, int layer, bool persist, uint32_t &e) {
   Row *r = a.r;
   const H *const *w = a.model->w[layer];
-  linear(w[DK], r->x, r->b, D, 256, a.count);
-  linear(w[DV], r->x, r->c, D, 256, a.count);
+  linear_panel<D, 256>(w[DK], r->panelInput, r->b, a.count);
+  linear_panel<D, 256>(w[DV], r->panelInput, r->c, a.count);
   sync(a.flags, e);
   for (int i = wave(); i < a.count * 2; i += waves()) {
     float *v = r[i / 2].b + (i % 2) * 128;
@@ -92,13 +92,10 @@ __device__ void conv_side(Row *r, int n, float *src, float *dst, const H *base, 
 }
 // Keep the residual and output convolution in FP32. The trained draft grows
 // past 65504 in its fourth layer. Its GEMMs still use packed FP16 operands.
-__device__ void draft_output(const H *w, Row *r, float *input, int k, int n, bool scaled) {
-  for (int i = wave(); i < n * D; i += waves()) {
-    int t = i / D, j = i % D;
-    float v = dot(w + size_t(j) * k, row(input, t), k);
-    if (!lane())
-      r[t].result[j] = scaled ? v * r[t].sharedGate : v;
-  }
+__device__ void draft_output(const H *w, Row *r, float *input, int k, int n, bool scaled, uint32_t *f,
+                             uint32_t &e) {
+  pack_input(input, r->panelInput, k, n, f, e);
+  short_projection<8, true>(w, r->panelInput, r->result, k, D, n, scaled ? &r->sharedGate : nullptr);
 }
 __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
   Row *r = a.r;
@@ -108,13 +105,15 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
   for (int side = 0; side < 2; side++) {
     norm(r->res, r->norm, w[side ? DPOST : DIN], D, 1, n, false);
     sync(f, e);
-    linear(w[side ? DMPROJ : DAPROJ], r->norm, r->idx, D, 512, n);
+    pack_input(r->norm, r->panelInput, D, n, f, e);
+    linear_panel<D, 512>(w[side ? DMPROJ : DAPROJ], r->panelInput, r->idx, n);
     sync(f, e);
     const H *base = w[side ? DMBASE : DABASE];
     conv_side(r, n, r->norm, r->x, base, 0);
     sync(f, e);
+    pack_input(r->x, r->panelInput, D, n, f, e);
     if (side == 0) {
-      linear(w[DQ], r->x, r->a, D, D, n);
+      linear_panel<D, D>(w[DQ], r->panelInput, r->a, n);
       draft_kv(a, layer, false, e);
       for (int i = wave(); i < n * 16; i += waves()) {
         float *q = r[i / 16].a + (i % 16) * 128;
@@ -122,14 +121,21 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
         rope(q, 128, a.start + i / 16);
       }
       sync(f, e);
-      for (int i = wave(); i < n * 16; i += waves()) {
-        int t = i / 16, h = i % 16, off = (h / 8) * 128 + lane(), pos = a.start + t;
+      // Parallelize the 2048-position window across eight waves per query.
+      // Keep candidate KV in the block and committed KV in the INT8 ring.
+      constexpr int splits = 8, stride = 130;
+      for (int i = wave(); i < n * 16 * splits; i += waves()) {
+        int t = i / (16 * splits), h = i / splits % 16, shard = i % splits, off = (h / 8) * 128 + lane(),
+            pos = a.start + t;
+        int first = max(0, pos - 2047), length = pos + 1 - first;
         float *q = r[t].a + h * 128;
+        float q0 = q[lane()], q1 = q[lane() + 64];
         float out[2] = {}, best = -INFINITY, den = 0;
-        for (int p = max(0, pos - 2047); p <= pos; p++) {
+        for (int p = first + length * shard / splits; p < first + length * (shard + 1) / splits; p++) {
           float k[2], v[2];
+#pragma unroll
           for (int j = 0; j < 2; j++) {
-            int c = off + j * 64;
+            int c = off + 64 * j;
             if (p < a.start) {
               int ix = (layer * 2048 + p % 2048) * 512 + c;
               k[j] = float(a.kv[ix]) * __half2float(a.scales[ix / 64]);
@@ -139,21 +145,44 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
               v[j] = r[p - a.start].c[c];
             }
           }
-          float d = sum(q[lane()] * k[0] + q[lane() + 64] * k[1]) * rsqrtf(128.f);
+          float d = sum(q0 * k[0] + q1 * k[1]) * rsqrtf(128.f);
           float m = fmaxf(best, d), old = expf(best - m), add = expf(d - m);
           den = den * old + add;
           best = m;
-          for (int j = 0; j < 2; j++)
-            out[j] = out[j] * old + v[j] * add;
+          out[0] = out[0] * old + v[0] * add;
+          out[1] = out[1] * old + v[1] * add;
         }
-        for (int j = 0; j < 2; j++)
-          r[t].y[h * 128 + lane() + 64 * j] = fp16(out[j] / den);
+        float *part = r[t].partial + (h * splits + shard) * stride;
+        part[lane()] = out[0];
+        part[64 + lane()] = out[1];
+        if (!lane()) {
+          part[128] = best;
+          part[129] = den;
+        }
       }
       sync(f, e);
-      draft_output(w[DO], r, r->y, D, n, false);
+      for (int i = wave(); i < n * 16; i += waves()) {
+        int t = i / 16, h = i % 16;
+        float *part = r[t].partial + h * splits * stride;
+        float best = -INFINITY, den = 0, v0 = 0, v1 = 0;
+#pragma unroll
+        for (int j = 0; j < splits; j++)
+          best = fmaxf(best, part[j * stride + 128]);
+#pragma unroll
+        for (int j = 0; j < splits; j++) {
+          float *v = part + j * stride, w = expf(v[128] - best);
+          den += w * v[129];
+          v0 += w * v[lane()];
+          v1 += w * v[64 + lane()];
+        }
+        r[t].y[h * 128 + lane()] = fp16(v0 / den);
+        r[t].y[h * 128 + 64 + lane()] = fp16(v1 / den);
+      }
+      sync(f, e);
+      draft_output(w[DO], r, r->y, D, n, false, f, e);
     } else {
-      linear(w[DGATE], r->x, r->a, D, 6144, n);
-      linear(w[DUP], r->x, r->mix, D, 6144, n);
+      linear_panel<D, 6144>(w[DGATE], r->panelInput, r->a, n);
+      linear_panel<D, 6144>(w[DUP], r->panelInput, r->mix, n);
       sync(f, e);
       for (int i = tid(); i < n * 6144; i += nt()) {
         int j = i % 6144;
@@ -173,7 +202,7 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
           r[t].a[k] = fp16(r[t].a[k] / scale);
       }
       sync(f, e);
-      draft_output(w[DDOWN], r, r->a, 6144, n, true);
+      draft_output(w[DDOWN], r, r->a, 6144, n, true, f, e);
     }
     sync(f, e);
     conv_side(r, n, r->result, r->x, base, 1);
@@ -183,69 +212,89 @@ __device__ void draft_layer(DraftRun &a, int layer, uint32_t &e) {
     sync(f, e);
   }
 }
-// Select each row's global top sixteen. Each thread holds its own sorted list.
-__device__ void candidates(DraftRun &a) {
-  __shared__ float vals[256];
-  __shared__ int ids[256], winner;
-  for (int t = blockIdx.x; t < a.count - 1; t += gridDim.x) {
-    int lane = threadIdx.x;
-    float score[16];
-    int id[16];
-    for (int k = 0; k < 16; k++) {
-      score[k] = -INFINITY;
-      id[k] = Vocab;
+// Keep each stripe's sixteen largest original vocabulary scores. A second
+// workgroup merge preserves the token-ID tie break over the whole vocabulary.
+template <int Local>
+__device__ void top_sixteen(const float *scores, const float *tokens, int start, int count, float *values,
+                            float *ids) {
+  auto ws = reinterpret_cast<float *>(workgroup_scratch());
+  auto wi = reinterpret_cast<int *>(ws + 4);
+  float local[Local];
+  int token[Local];
+#pragma unroll
+  for (int j = 0; j < Local; j++) {
+    local[j] = -INFINITY;
+    token[j] = Vocab;
+  }
+  for (int i = threadIdx.x; i < count; i += 256) {
+    float v = scores[start + i];
+    int id = tokens ? int(tokens[start + i]) : start + i;
+    if (v < local[Local - 1] || (v == local[Local - 1] && id >= token[Local - 1]))
+      continue;
+    int j = Local - 1;
+    while (j && (v > local[j - 1] || (v == local[j - 1] && id < token[j - 1]))) {
+      local[j] = local[j - 1];
+      token[j] = token[j - 1];
+      j--;
     }
-    for (int i = lane; i < Vocab; i += 256) {
-      float s = a.logits[t * Vocab + i];
-      if (s <= score[15])
-        continue;
-      int j = 15;
-      while (j && s > score[j - 1]) {
-        score[j] = score[j - 1];
-        id[j] = id[j - 1];
-        j--;
-      }
-      score[j] = s;
-      id[j] = i;
+    local[j] = v;
+    token[j] = id;
+  }
+  int ptr = 0;
+  for (int j = 0; j < 16; j++) {
+    float score = ptr < Local ? local[ptr] : -INFINITY;
+    int id = ptr < Local ? token[ptr] : Vocab;
+    float m = maxval(score);
+    int winner = score == m ? id : Vocab;
+    for (int k = 32; k; k /= 2)
+      winner = min(winner, __shfl_down(winner, k));
+    if (!lane()) {
+      ws[threadIdx.x / 64] = m;
+      wi[threadIdx.x / 64] = winner;
     }
-    int ptr = 0;
-    for (int k = 0; k < 16; k++) {
-      vals[lane] = score[ptr];
-      ids[lane] = id[ptr];
-      __syncthreads();
-      for (int offset = 128; offset; offset /= 2) {
-        if (lane < offset && (vals[lane + offset] > vals[lane] ||
-                              (vals[lane + offset] == vals[lane] && ids[lane + offset] < ids[lane]))) {
-          vals[lane] = vals[lane + offset];
-          ids[lane] = ids[lane + offset];
-        }
-        __syncthreads();
-      }
-      if (!lane) {
-        winner = ids[0];
-
-        a.r[t + 1].route[k] = vals[0];
-        a.r[t + 1].mid[k] = float(winner);
-      }
-      __syncthreads();
-      if (id[ptr] == winner && k < 15)
-        ptr++;
-      __syncthreads();
+    __syncthreads();
+    float best = ws[lane() % 4];
+    best = fmaxf(best, __shfl_xor(best, 2));
+    best = fmaxf(best, __shfl_xor(best, 1));
+    winner = ws[lane() % 4] == best ? wi[lane() % 4] : Vocab;
+    winner = min(winner, __shfl_xor(winner, 2));
+    winner = min(winner, __shfl_xor(winner, 1));
+    if (!threadIdx.x) {
+      values[j] = best;
+      ids[j] = float(winner);
     }
+    if (id == winner)
+      ptr++;
+    __syncthreads();
+  }
+}
+__device__ void candidates(DraftRun &a, uint32_t &epoch) {
+  constexpr int stripes = 32;
+  for (int job = blockIdx.x; job < (a.count - 1) * stripes; job += gridDim.x) {
+    int t = job / stripes, p = job % stripes, first = Vocab * p / stripes, end = Vocab * (p + 1) / stripes;
+    Row &r = a.r[t + 1];
+    top_sixteen<16>(a.logits + t * Vocab, nullptr, first, end - first, r.gu + 16 * p, r.expert + 16 * p);
+  }
+  sync(a.flags, epoch);
+  for (int t = blockIdx.x + 1; t < a.count; t += gridDim.x) {
+    Row &r = a.r[t];
+    top_sixteen<2>(r.gu, r.expert, 0, stripes * 16, r.route, r.mid);
   }
 }
 } // namespace q4
-extern "C" __global__ __launch_bounds__(256, 1) void qwen4_draft_context(DraftRun a) {
-  uint32_t e = __hip_atomic_load(a.flags + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-  linear(a.model->fc, a.r->aux, a.r->result, 5 * D, D, a.count);
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_context(DraftRun a) {
+  uint32_t e = initial_epoch(a.flags);
+  pack_input(a.r->aux, a.r->panelInput, 5 * D, a.count, a.flags, e);
+  linear_panel<5 * D, D>(a.model->fc, a.r->panelInput, a.r->result, a.count);
   sync(a.flags, e);
   norm(a.r->result, a.r->x, a.model->hiddenNorm, D, 1, a.count, false);
   sync(a.flags, e);
+  pack_input(a.r->x, a.r->panelInput, D, a.count, a.flags, e);
   for (int i = 0; i < 5; i++)
     draft_kv(a, i, true, e);
 }
-extern "C" __global__ __launch_bounds__(256, 1) void qwen4_draft_propose(DraftRun a) {
-  uint32_t e = __hip_atomic_load(a.flags + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_propose(DraftRun a) {
+  uint32_t e = initial_epoch(a.flags);
   for (int i = tid(); i < a.count * D; i += nt())
     a.r[i / D].res[i % D] = __half2float(a.emb[i]);
   sync(a.flags, e);
@@ -256,37 +305,54 @@ extern "C" __global__ __launch_bounds__(256, 1) void qwen4_draft_propose(DraftRu
   }
   norm(a.r->res, a.r->x, a.model->finalNorm, D, 1, a.count, false);
   sync(a.flags, e);
-  linear(a.model->project, a.r[1].x, a.r[1].lo, D, 256, a.count - 1);
+  pack_input(a.r[1].x, a.r[1].panelInput, D, a.count - 1, a.flags, e);
+  linear_panel<D, 256>(a.model->project, a.r[1].panelInput, a.r[1].lo, a.count - 1);
   head(a.model->head, a.r + 1, a.count - 1, a.logits, nullptr, a.flags, e);
   sync(a.flags, e);
   draft_probe(a, a.r[1].x, D, 6);
   draft_probe(a, a.logits, Vocab, 7);
-  candidates(a);
+  candidates(a, e);
   sync(a.flags, e);
   draft_probe(a, a.r[1].mid, 16, 8);
   draft_probe(a, a.r[1].route, 16, 9);
-  int prev = a.anchor;
-  for (int t = 1; t < a.count; t++) {
-    if (wave() < 16) {
-      int k = wave(), id = int(a.r[t].mid[k]);
-      float d = 0;
-      if (id >= 0 && id < Vocab && prev >= 0 && prev < Vocab)
-        for (int j = lane(); j < 256; j += 64)
-          d = fmaf(__half2float(a.model->pred[size_t(prev) * 256 + j]) * a.r[t].lo[j],
-                   __half2float(a.model->succ[size_t(id) * 256 + j]), d);
-      d = sum(d);
-      if (!lane())
-        a.r[t].route[k] += d;
-    }
-    sync(a.flags, e);
-    int best = 0;
-    for (int k = 1; k < 16; k++)
-      if (a.r[t].route[k] > a.r[t].route[best])
-        best = k;
-    prev = int(a.r[t].mid[best]);
-    if (!tid())
-      a.ids[t] = prev;
+  // Score all predecessor/successor pairs before walking the greedy path.
+  // This also retains the remaining proposals after a target correction.
+  constexpr int candidatesPerRow = 16;
+  for (int edge = wave(); edge < 16 + (a.count - 2) * 256; edge += waves()) {
+    int t = edge < 16 ? 1 : 2 + (edge - 16) / 256;
+    int rank = edge < 16 ? 0 : ((edge - 16) / 16) % 16, next = edge % 16;
+    int prev = t == 1 ? a.anchor : int(a.r[t - 1].mid[rank]);
+    int id = int(a.r[t].mid[next]);
+    float d = 0;
+    if (id >= 0 && id < Vocab && prev >= 0 && prev < Vocab)
+      for (int j = lane(); j < 256; j += 64)
+        d = fmaf(__half2float(a.model->pred[size_t(prev) * 256 + j]) * a.r[t].lo[j],
+                 __half2float(a.model->succ[size_t(id) * 256 + j]), d);
+    d = sum(d);
+    if (!lane())
+      a.r[t].gu[rank * 16 + next] = a.r[t].route[next] + d;
   }
-  if (!tid())
+  sync(a.flags, e);
+  int *tokens = a.ids + 80, *edges = tokens + 7 * candidatesPerRow;
+  for (int job = wave(); job < (a.count - 1) * 16; job += waves()) {
+    int t = 1 + job / 16, prev = job % 16;
+    if (!lane())
+      tokens[job] = int(a.r[t].mid[prev]);
+    if (t == 1 && prev)
+      continue;
+    float score = lane() < 16 ? a.r[t].gu[prev * 16 + lane()] : -INFINITY;
+    float best = maxval(score);
+    auto winners = __ballot(lane() < 16 && score == best);
+    if (!lane())
+      edges[job] = winners ? __ffsll(winners) - 1 : 0;
+  }
+  sync(a.flags, e);
+  if (!tid()) {
+    int rank = 0;
     a.ids[0] = a.anchor;
+    for (int t = 0; t < a.count - 1; t++) {
+      rank = edges[t * 16 + rank];
+      a.ids[t + 1] = tokens[t * 16 + rank];
+    }
+  }
 }

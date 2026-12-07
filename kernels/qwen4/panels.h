@@ -1,0 +1,212 @@
+#pragma once
+#include "common.h"
+
+namespace q4 {
+// Wide dense matrices store 64 contiguous channels for the tiled GEMM.
+// The verifier partitions each panel across several short dot products.
+__device__ int panel_shift(int n, int m) {
+  return n >= 512 && m >= 1024 ? 6 : n >= 1024 && m <= 512 ? 0 : n >= 512 ? 2 : 3;
+}
+__device__ const uint4 *fp16_panel(const H *w, int col, int width, int shift) {
+  return reinterpret_cast<const uint4 *>(w) + (size_t(col >> shift) * (width / 8) << shift) +
+         (col & ((1 << shift) - 1));
+}
+__device__ uint4 read_activation8(const float *p) {
+  float4 x = reinterpret_cast<const float4 *>(p)[0];
+  float4 y = reinterpret_cast<const float4 *>(p)[1];
+  return make_uint4(halfPair(x.x, x.y), halfPair(x.z, x.w), halfPair(y.x, y.y), halfPair(y.z, y.w));
+}
+__device__ float packed_dot8(uint4 w, uint4 x, float v) {
+  v = dot2(w.x, x.x, v);
+  v = dot2(w.y, x.y, v);
+  v = dot2(w.z, x.z, v);
+  return dot2(w.w, x.w, v);
+}
+// Pack each activation once. Several projections of the same hidden state share it.
+__device__ void pack_input(float *x, uint32_t *out, int n, int rows, uint32_t *f, uint32_t &e) {
+  for (int i = tid(); i < rows * (n / 8); i += nt()) {
+    int t = i / (n / 8), k = i % (n / 8);
+    reinterpret_cast<uint4 *>(row(out, t))[k] = read_activation8(row(x, t) + k * 8);
+  }
+  sync(f, e);
+}
+template <int Width, int Cols, bool Raw = false, int Physical = Cols>
+__device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float *out, int n, int m, int rows,
+                                            const float *factors = nullptr) {
+  constexpr int shards = 64 / Cols;
+  for (int task = wave(); task < (m / Cols) * ((rows + Width - 1) / Width); task += waves()) {
+    int col = task % (m / Cols) * Cols + lane() % Cols, t0 = task / (m / Cols) * Width;
+    int used = min(Width, rows - t0);
+    const uint4 *weights = fp16_panel(w, col, n, __builtin_ctz(Physical));
+    const uint4 *activations[Width];
+#pragma unroll
+    for (int t = 0; t < Width; t++)
+      activations[t] = reinterpret_cast<const uint4 *>(row(x, t0 + min(t, used - 1)));
+    float acc[Width] = {};
+    for (int k = lane() / Cols; k < n / 8; k += shards) {
+      uint4 weight = weights[k * Physical];
+#pragma unroll
+      for (int t = 0; t < Width; t++)
+        acc[t] = packed_dot8(weight, activations[t][k], acc[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < Width; t++)
+      if (t < used) {
+        float v = acc[t];
+#pragma unroll
+        for (int shift = 32; shift >= Cols; shift /= 2)
+          v += __shfl_down(v, shift);
+        if (lane() < Cols)
+          if constexpr (Raw)
+            row(out, t0 + t)[col] = v * (factors ? *row(factors, t0 + t) : 1.f);
+          else
+            row(out, t0 + t)[col] = fp16(v);
+      }
+  }
+}
+template <int M, int Splits = 1>
+__device__ __forceinline__ void panel_gemm(const H *w, const uint32_t *x, float *out, int n, int m, int rows) {
+  constexpr int depth = 16;
+  constexpr int mr = M / 16;
+  auto b = reinterpret_cast<uint32_t (*)[64]>(workgroup_scratch());
+  auto a = reinterpret_cast<uint32_t (*)[M]>(workgroup_scratch() + depth * 64);
+  int lid = threadIdx.x, c = (lid % 16) * 4, r = (lid / 16) * mr, panels = m / 64;
+  for (int job = blockIdx.x; job < Splits * panels * ((rows + M - 1) / M); job += gridDim.x) {
+    int tile = job / Splits, stripe = job % Splits;
+    int c0 = tile % panels * 64, t0 = tile / panels * M;
+    int shift = panel_shift(n, m), pw = 1 << shift;
+    int j = (lid >> (shift + 2)) * pw + (lid & (pw - 1)), kblock = (lid >> shift) & 3;
+    const uint4 *src = fp16_panel(w, c0 + j, n, shift);
+    float sum[mr][4] = {};
+    for (int start = stripe * (n / Splits); start < (stripe + 1) * (n / Splits); start += 32) {
+      uint4 v = src[((start / 8) + kblock) * pw];
+      int k = kblock * 4;
+      b[k][j] = v.x;
+      b[k + 1][j] = v.y;
+      b[k + 2][j] = v.z;
+      b[k + 3][j] = v.w;
+      if (lid < M * 4) {
+        int t = lid / 4, l = lid % 4 * 4;
+        uint4 u = t0 + t < rows ? reinterpret_cast<const uint4 *>(row(x, t0 + t))[(start + 2 * l) / 8]
+                                : make_uint4(0, 0, 0, 0);
+        a[l][t] = u.x;
+        a[l + 1][t] = u.y;
+        a[l + 2][t] = u.z;
+        a[l + 3][t] = u.w;
+      }
+      __syncthreads();
+#pragma unroll 4
+      for (int k = 0; k < depth; k++) {
+        uint4 wb = *reinterpret_cast<const uint4 *>(&b[k][c]);
+#pragma unroll
+        for (int rj = 0; rj < mr; rj++) {
+          uint32_t at = a[k][r + rj];
+          sum[rj][0] = dot2(wb.x, at, sum[rj][0]);
+          sum[rj][1] = dot2(wb.y, at, sum[rj][1]);
+          sum[rj][2] = dot2(wb.z, at, sum[rj][2]);
+          sum[rj][3] = dot2(wb.w, at, sum[rj][3]);
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int rj = 0; rj < mr; rj++)
+      if (t0 + r + rj < rows) {
+        auto *dst = reinterpret_cast<float4 *>(row(out, t0 + r + rj) + stripe * m + c0 + c);
+        if constexpr (Splits > 1)
+          *dst = make_float4(sum[rj][0], sum[rj][1], sum[rj][2], sum[rj][3]);
+        else
+          *dst = make_float4(fp16(sum[rj][0]), fp16(sum[rj][1]), fp16(sum[rj][2]), fp16(sum[rj][3]));
+      }
+  }
+}
+template <int Width, bool Raw = false>
+__device__ __forceinline__ void short_projection(const H *w, const uint32_t *x, float *out, int n, int m,
+                                                 int rows, const float *factors = nullptr) {
+  int shift = panel_shift(n, m);
+  if (shift == 6)
+    panel_short<Width, 4, Raw, 64>(w, x, out, n, m, rows, factors);
+  else if (shift == 0)
+    panel_short<Width, 1, Raw>(w, x, out, n, m, rows, factors);
+  else if (shift == 2)
+    panel_short<Width, 4, Raw>(w, x, out, n, m, rows, factors);
+  else
+    panel_short<Width, 8, Raw>(w, x, out, n, m, rows, factors);
+}
+// The 8192 by 256 hyperconnection projects into too few channel panels to
+// fill the card. Assign independent K stripes and merge their FP32 results.
+constexpr int controlSplits = 8;
+template <int Width> __device__ void small_control(const H *w, Row *r, int n) {
+  constexpr int K = 8192, M = 256, T = controlSplits, span = K / T;
+  for (int job = wave(); job < M * T * ((n + Width - 1) / Width); job += waves()) {
+    int col = job % M, stripe = job / M % T, t0 = job / (M * T) * Width;
+    const uint4 *b = reinterpret_cast<const uint4 *>(w + size_t(col) * K + stripe * span);
+    float acc[Width] = {};
+    for (int k = lane(); k < span / 8; k += 64) {
+      uint4 wt = b[k];
+#pragma unroll
+      for (int j = 0; j < Width; j++) {
+        const uint4 *x =
+            reinterpret_cast<const uint4 *>(r[min(t0 + j, n - 1)].panelInput) + stripe * (span / 8);
+        acc[j] = packed_dot8(wt, x[k], acc[j]);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < Width; j++)
+      if (t0 + j < n) {
+        float v = sum(acc[j]);
+        if (!lane())
+          r[t0 + j].a[stripe * M + col] = v;
+      }
+  }
+}
+__device__ __noinline__ void control_down(const H *w, Row *r, int n) {
+  if (n >= 16)
+    panel_gemm<32, controlSplits>(w, r->panelInput, r->a, 8192, 256, n);
+  else if (n == 1)
+    small_control<1>(w, r, n);
+  else
+    small_control<8>(w, r, n);
+}
+// Keep dimensions constant inside the inner loops. Reuse one compiled operation
+// at every layer with that shape.
+template <int n, int m>
+__device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *out, int rows) {
+  if (rows < 16) {
+    if (rows == 1)
+      short_projection<1>(w, x, out, n, m, rows);
+    else
+      short_projection<8>(w, x, out, n, m, rows);
+  } else if (m >= 2048 && rows >= 64)
+    panel_gemm<64>(w, x, out, n, m, rows);
+  else
+    panel_gemm<16>(w, x, out, n, m, rows);
+}
+template <int K, int M> __device__ void small_projection(const H *w, const uint32_t *x, float *out, int rows) {
+  for (int work = wave(); work < rows * M; work += waves()) {
+    int t = work / M, j = work % M;
+    const uint4 *a = reinterpret_cast<const uint4 *>(row(x, t)),
+                *b = reinterpret_cast<const uint4 *>(w + j * K);
+    float p = 0, q = 0, u = 0, v = 0;
+#pragma unroll 4
+    for (int k = lane(); k < K / 8; k += 64) {
+      uint4 w8 = b[k], x8 = a[k];
+      p = dot2(w8.x, x8.x, p);
+      q = dot2(w8.y, x8.y, q);
+      u = dot2(w8.z, x8.z, u);
+      v = dot2(w8.w, x8.w, v);
+    }
+    float d = sum((p + q) + (u + v));
+    if (!lane())
+      row(out, t)[j] = fp16(d);
+  }
+}
+} // namespace q4
+
+extern "C" __global__ void qwen4_fp16_panel(const uint4 *src, uint4 *dst, int rows, int width, int shift) {
+  int chunks = width / 8, pw = 1 << shift;
+  for (int i = q4::tid(); i < rows * chunks; i += q4::nt()) {
+    int col = (i / (pw * chunks)) * pw + (i & (pw - 1)), k = (i >> shift) % chunks;
+    dst[i] = src[size_t(col) * chunks + k];
+  }
+}
