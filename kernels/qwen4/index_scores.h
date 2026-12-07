@@ -25,9 +25,26 @@ __device__ __noinline__ void pack_index_keys(Row *rows, const H *keys, int count
   }
 }
 
+// Each tile stores 32 queries and four heads in the first row's idle gate buffer.
+// A score workgroup reads the same FP16 pairs as the direct projection path.
+__device__ __noinline__ void pack_index_queries(Row *rows, int n) {
+  constexpr int queries = 32, heads = 4, depth = 64, words = queries * heads * depth;
+  static_assert(sizeof(Row::gu) == words * sizeof(uint32_t));
+  for (int i = tid(); i < ((n + queries - 1) / queries) * words; i += nt()) {
+    int first = (i / words) * queries, word = i % words;
+    int t = first + (word % (queries * heads)) / heads;
+    uint32_t value = 0;
+    if (t < n) {
+      const float *src = rows[t].idx + (word % heads) * 128 + 2 * (word / (queries * heads));
+      value = halfPair(src[0], src[1]);
+    }
+    reinterpret_cast<uint32_t *>(rows[first].gu)[word] = value;
+  }
+}
+
 // Four query heads share the same compressed keys. Each lane accumulates
 // a rectangle of scores in registers before applying the per-head ReLU.
-template <int Queries, int Keys, int Depth, bool PackedKeys = false>
+template <int Queries, int Keys, int Depth, bool Packed = false>
 __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int groups, Row *panels = nullptr) {
   constexpr int qr = Queries / 16, kc = Keys / 16;
   static_assert((Depth / 2) * (4 * Queries + Keys) * sizeof(uint32_t) <= 32768);
@@ -39,16 +56,21 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
     int t0 = tile / blocks * Queries, g0 = tile % blocks * Keys;
     if (g0 >= (run.start + min(t0 + Queries, run.count)) / 4)
       continue;
+    constexpr int dotUnroll = Packed ? Depth / 2 : 4;
     float acc[qr][4][kc] = {};
     for (int k0 = 0; k0 < 128; k0 += Depth) {
-      if constexpr (PackedKeys) {
-        static_assert(Keys == 128);
+      if constexpr (Packed) {
+        static_assert(Keys == 128 && Queries == 32);
         using Global4 = const uint32_t __attribute__((ext_vector_type(4), address_space(1)));
-        auto block = index_key_panel(panels, g0 / Keys) + (k0 / 2) * Keys;
-        auto src = reinterpret_cast<Global4 *>(uintptr_t(block));
+        auto key = index_key_panel(panels, g0 / Keys) + (k0 / 2) * Keys;
+        auto query = reinterpret_cast<const uint32_t *>(run.r[t0].gu) + (k0 / 2) * (Queries * 4);
+        auto ksrc = reinterpret_cast<Global4 *>(uintptr_t(key));
+        auto qsrc = reinterpret_cast<Global4 *>(uintptr_t(query));
 #pragma unroll
-        for (int v = lid; v < (Depth / 2) * (Keys / 4); v += 256)
-          reinterpret_cast<uint4 *>(kt)[v] = __builtin_bit_cast(uint4, src[v]);
+        for (int v = lid; v < (Depth / 2) * (Keys / 4); v += 256) {
+          reinterpret_cast<uint4 *>(kt)[v] = __builtin_bit_cast(uint4, ksrc[v]);
+          reinterpret_cast<uint4 *>(qt)[v] = __builtin_bit_cast(uint4, qsrc[v]);
+        }
       } else {
 #pragma unroll
         for (int i = lid; i < (Depth / 8) * Keys; i += 256) {
@@ -61,19 +83,19 @@ __device__ __noinline__ void tiled_index_scores(Run &run, const H *keys, int gro
           kt[k + 2][b] = v.z;
           kt[k + 3][b] = v.w;
         }
-      }
 #pragma unroll
-      for (int i = lid; i < Queries * 4 * (Depth / 8); i += 256) {
-        int b = i / (Depth / 8), h = b % 4, t = t0 + b / 4, k = (i % (Depth / 8)) * 4;
-        uint4 v =
-            t < run.count ? read_activation8(run.r[t].idx + h * 128 + k0 + k * 2) : make_uint4(0, 0, 0, 0);
-        qt[k][b] = v.x;
-        qt[k + 1][b] = v.y;
-        qt[k + 2][b] = v.z;
-        qt[k + 3][b] = v.w;
+        for (int i = lid; i < Queries * 4 * (Depth / 8); i += 256) {
+          int b = i / (Depth / 8), h = b % 4, t = t0 + b / 4, k = (i % (Depth / 8)) * 4;
+          uint4 v =
+              t < run.count ? read_activation8(run.r[t].idx + h * 128 + k0 + k * 2) : make_uint4(0, 0, 0, 0);
+          qt[k][b] = v.x;
+          qt[k + 1][b] = v.y;
+          qt[k + 2][b] = v.z;
+          qt[k + 3][b] = v.w;
+        }
       }
       __syncthreads();
-#pragma unroll 4
+#pragma unroll dotUnroll
       for (int k = 0; k < Depth / 2; k++) {
         uint4 keys[kc / 4];
 #pragma unroll
