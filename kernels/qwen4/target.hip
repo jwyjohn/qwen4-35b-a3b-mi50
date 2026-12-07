@@ -27,6 +27,15 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
   Row *r = run.r;
   uint32_t epoch = initial_epoch(run.barrier);
   if (run.first == 0) {
+    if (!Span && run.priorState) {
+      // GDN writes every state cell. Only the short history rings need a copy.
+      constexpr size_t state = 30 * 32 * 128 * 128;
+      constexpr size_t ringBytes = (30 * 3 * 8192 + 9 * 8192) * sizeof(H) + 10 * 4 * 128 * sizeof(float);
+      auto src = reinterpret_cast<const uint4 *>(run.priorState + state);
+      auto dst = reinterpret_cast<uint4 *>(run.cache->gdn + state);
+      for (int j = tid(); j < ringBytes / sizeof(uint4); j += nt())
+        dst[j] = src[j];
+    }
     for (int i = tid(); i < run.count * 4 * D; i += nt()) {
       int t = i / (4 * D);
       r[t].res[i % (4 * D)] = __half2float(run.emb[t * D + i % D]);

@@ -434,9 +434,6 @@ func (e *Engine) generate(req *model.Request, emit func(model.Step) bool, spec b
 			ids = path[:min(len(path), req.MaxTokens-res.Output)]
 			confidence = lattice.pathConfidence(start-latticeStart, ids)
 			ids = ids[:policy.width(confidence, len(ids), time.Since(stageStart))]
-			if err = e.copy(e.recurrent.VA, e.backup.VA, e.recurrentBytes); err != nil {
-				return nil, err
-			}
 			res.Rounds++
 			res.Verified += len(ids) - 1
 		}

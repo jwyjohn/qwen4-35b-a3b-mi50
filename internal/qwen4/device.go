@@ -19,6 +19,7 @@ import (
 type runArgs struct {
 	Target, Cache, Rows, Barrier, Embedding, PLE, Logits, Scores, Selected, Ticks, Verify, Winners, Routes uint64
 	Start, Count, Capacity, Stride, First, End, LogitFrom, AuxFrom                                         int32
+	PriorState                                                                                             uint64
 }
 type residentKernels struct {
 	forward, prefillSpan, contextKV, propose *kfd.Kernel
@@ -201,6 +202,7 @@ type Engine struct {
 	eng                       *Engram
 	emb, ple, output, staging *kfd.Buffer
 	recurrent, backup         *kfd.Buffer
+	backupCache               uint64
 	recurrentBytes            uint64
 	History                   History
 	Position                  int
@@ -506,6 +508,17 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Both descriptors share the append-only KV. Each descriptor owns its
+	// GDN state and its short history rings.
+	for i := range cacheWords {
+		if i < 3 || (i-3)%4 == 3 {
+			cacheWords[i] = e.backup.VA + (cacheWords[i] - e.recurrent.VA)
+		}
+	}
+	e.backupCache, err = e.descriptor(cacheWords)
+	if err != nil {
+		return nil, err
+	}
 	clear(e.staging.Bytes()[:4096])
 	if err = e.copy(e.staging.VA, e.args.Barrier, 4096); err != nil {
 		return nil, err
@@ -573,6 +586,8 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom
 	}
 	if logits == n && n > 1 {
 		arg.Verify = e.verifyLog
+		arg.PriorState = e.recurrent.VA
+		arg.Cache = e.backupCache
 	}
 	begin := time.Now()
 	kernel := e.forward
@@ -621,6 +636,10 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom
 		}{"target", e.Position, n, logits, counts}); err != nil {
 			return err
 		}
+	}
+	if arg.PriorState != 0 {
+		e.recurrent, e.backup = e.backup, e.recurrent
+		e.args.Cache, e.backupCache = e.backupCache, e.args.Cache
 	}
 	e.Position += n
 	e.History = h

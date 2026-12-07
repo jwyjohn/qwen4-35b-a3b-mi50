@@ -116,11 +116,15 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
   constexpr int lanes = 16, keys = 128 / lanes;
   int sub = lane() % lanes;
   float st[cols][keys];
+  const H *initial = state;
+  if constexpr (!Packed)
+    if (run.priorState)
+      initial = run.priorState + size_t(idx) * 32 * 128 * 128;
 #pragma unroll
   for (int c = 0; c < cols; c++) {
     // Each lane owns eight key positions. Store them together to read the
     // state with one aligned vector transaction per lane and value column.
-    const auto *src = reinterpret_cast<const uint4 *>(state + (col + c) * 128);
+    const auto *src = reinterpret_cast<const uint4 *>(initial + (col + c) * 128);
     uint4 packed = run.start ? src[sub] : make_uint4(0, 0, 0, 0);
 #pragma unroll
     for (int j = 0; j < keys; j++)

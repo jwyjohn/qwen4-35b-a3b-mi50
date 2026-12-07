@@ -106,6 +106,7 @@ struct Run {
   uint8_t *routes;
   int start, count, capacity, scoreStride;
   int first, end, logitFrom, auxFrom;
+  const H *priorState; // Live recurrent allocation on entry to a verification block.
 };
 // Each phase has exclusive use of this workgroup storage. The verifier can stage eight
 // full-width vocabulary inputs. Sharing it permits two resident blocks.
