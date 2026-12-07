@@ -46,6 +46,12 @@ class Geometry:
 
         self.dense = matrix_bytes(lambda k: k.startswith("layers."))
         self.dense_w4 = matrix_bytes(lambda k: k.startswith("layers."), "w4g32")
+        def unused_final_matrix(name):
+            return name.startswith(("layers.39.mlp.", "layers.39.mlp_hyper_connection.")) or name in {
+                "layers.39.self_attn.q_proj.weight", "layers.39.self_attn.o_proj.weight"}
+
+        self.final_unused = matrix_bytes(unused_final_matrix)
+        self.final_unused_w4 = matrix_bytes(unused_final_matrix, "w4g32")
         self.head = matrix_bytes(lambda k: k == "lm_head.weight")
         self.head_w4 = matrix_bytes(lambda k: k == "lm_head.weight", "w4g32")
         self.draft_head = tensors.get("draft.lm_head.weight", tensors["lm_head.weight"])["size"]
@@ -64,7 +70,9 @@ class Geometry:
     def target(self, step):
         start, n, outputs = (step[k] for k in ("Position", "Rows", "LogitRows"))
         distinct = step["Distinct"]
-        if len(distinct) != 40 or any(v < 8 or v > min(n * 8, 256) for v in distinct):
+        cache_only = n >= 512 and outputs == 0 and distinct[-1:] == [0]
+        routed = distinct[:-1] if cache_only else distinct
+        if len(distinct) != 40 or any(v < 8 or v > min(n * 8, 256) for v in routed):
             raise ValueError("invalid reference expert counts")
         # Two FLOPs per FP16 matrix element, two stored bytes per element.
         # A stored W4 G32 group has 18 bytes and contributes 64 INT8 ops.
@@ -73,25 +81,30 @@ class Geometry:
                     f16=self.dense * n + (self.head + self.final) * outputs,
                     hbm=self.dense + self.dense_w4 + sum(v * b for v, b in zip(distinct, self.experts)),
                     host=n * 4096)
+        if cache_only:
+            work.i8 -= self.final_unused_w4 * n // 18 * 64
+            work.f16 -= self.final_unused * n
+            work.hbm -= self.final_unused + self.final_unused_w4
         if outputs:
             work.hbm += self.head + self.final + self.head_w4 + self.final_w4
         # Three expert matrices per selected expert: gate, up, down.
         expert_ops = n * 8 * 3 * 2048 * 512 * 2
         work.f16 += expert_ops * len(self.protected)
-        work.i8 += expert_ops * (40 - len(self.protected))
+        work.i8 += expert_ops * (len(routed) - len(self.protected))
         # Decay, prediction, rank-one update, and readout of the GDN state.
         work.f32 += n * 30 * 32 * 128 * 128 * 7
+        attention_layers = 9 if cache_only else 10
         for p in range(start + 1, start + n + 1):
             groups = p // 4
             attended = min(groups, 512) * 4 + p % 4
-            work.f16 += 10 * 16 * attended * 256 * 4
+            work.f16 += attention_layers * 16 * attended * 256 * 4
             if groups > 512:
-                work.f16 += 10 * groups * 4 * 128 * 2
+                work.f16 += attention_layers * groups * 4 * 128 * 2
         # Allow maximal KV and compressed-index reuse between verifier rows.
         last = start + n
-        work.hbm += 10 * min(2048, last) * 1024
+        work.hbm += attention_layers * min(2048, last) * 1024
         if last // 4 > 512:
-            work.hbm += 10 * (last // 4) * 128 * 2
+            work.hbm += attention_layers * (last // 4) * 128 * 2
         return work
 
     def draft_block(self, pos, vocab_rows=None, shared_head=False):

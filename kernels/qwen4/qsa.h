@@ -88,7 +88,7 @@ __device__ void select_blocks(Run &run) {
     __syncthreads();
   }
 }
-__device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch) {
+__device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch, bool cacheOnly) {
   verifier_rows(run.count);
   int n = run.count;
   Row *r = run.r;
@@ -96,7 +96,8 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   QCache cache = run.cache->q[layer / 4];
   if (dense_w4(l.w[AQ]))
     prepare_dense<D>(r, r->panelInput, n, f, epoch);
-  target_projection<D, 8192>(l.w[AQ], r, r->panelInput, r->a, n);
+  if (!cacheOnly)
+    target_projection<D, 8192>(l.w[AQ], r, r->panelInput, r->a, n);
   if (n >= 256 && !dense_w4(l.w[AK])) {
     large_panel<0, 4, 4, 1, PanelUse::QsaKVIndex>(l.w[AK], r->panelInput, r->b, D, 1664, n, r, &l);
   } else {
@@ -106,11 +107,13 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   }
   sync(f, epoch);
   mark_stage(run, layer, 0);
-  for (int i = wave(); i < n * 16; i += waves()) {
-    int t = i / 16;
-    float *q = r[t].a + (i % 16) * 512;
-    norm_head(q, l.w[AQN], 256);
-    rope(q, 64, run.start + t);
+  if (!cacheOnly) {
+    for (int i = wave(); i < n * 16; i += waves()) {
+      int t = i / 16;
+      float *q = r[t].a + (i % 16) * 512;
+      norm_head(q, l.w[AQN], 256);
+      rope(q, 64, run.start + t);
+    }
   }
   for (int i = wave(); i < n * 2; i += waves()) {
     int t = i / 2;
@@ -118,10 +121,12 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
     norm_head(k, l.w[AKN], 256);
     rope(k, 64, run.start + t);
   }
-  for (int i = wave(); i < n * 4; i += waves()) {
-    float *q = r[i / 4].idx + (i % 4) * 128;
-    norm_head(q, l.w[IQN], 128);
-    rope(q, 64, run.start + i / 4);
+  if (!cacheOnly) {
+    for (int i = wave(); i < n * 4; i += waves()) {
+      float *q = r[i / 4].idx + (i % 4) * 128;
+      norm_head(q, l.w[IQN], 128);
+      rope(q, 64, run.start + i / 4);
+    }
   }
   sync(f, epoch);
   for (int i = wave(); i < n * 16; i += waves()) {
@@ -171,6 +176,8 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
       run.verify[i / 128].tail[layer / 4][i % 128] = r[i / 128].idx[512 + i % 128];
   }
   mark_stage(run, layer, 1);
+  if (cacheOnly)
+    return;
   // Reuse the score buffer across windows. Each row keeps its selected keys.
 #ifdef QWEN4_VERIFY_ROWS
   constexpr int slots = 256;

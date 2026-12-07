@@ -707,7 +707,7 @@ func (e *Engine) targetStaged(ids []int32, logits int, h History, slot promptSlo
 		if err = e.copy(e.deviceTrace.VA, e.trace.VA, 8192); err != nil {
 			return err
 		}
-		e.reportTrace(n, wall)
+		e.reportTrace(n, wall, n >= 512 && logits == 0)
 	}
 	if logits > 0 && !e.deviceGreedy {
 		if err = e.copy(e.deviceLogits.VA, e.output.VA, uint64(logits*Vocab*4)); err != nil {
@@ -720,7 +720,11 @@ func (e *Engine) targetStaged(ids []int32, logits int, h History, slot promptSlo
 		}
 		ids := e.routeBuffer.Bytes()
 		var counts [40]int
-		for layer := range counts {
+		layers := len(counts)
+		if n >= 512 && logits == 0 {
+			layers--
+		}
+		for layer := range layers {
 			var seen [256]bool
 			for _, id := range ids[layer*n*8 : (layer+1)*n*8] {
 				if !seen[id] {
@@ -769,6 +773,9 @@ func (e *Engine) prefillChunks(arg runArgs) error {
 	span := e.chunks.begin
 	for layer := int32(0); layer < 40; layer++ {
 		arg.End = layer + 1
+		if layer == 39 && arg.LogitFrom == arg.Count {
+			return dispatch(e.GPU, span, e.targetGroups, &arg)
+		}
 		enqueue(e.GPU, span, e.targetGroups, &arg)
 		arg.First = layer
 		span = e.chunks.resume
@@ -800,6 +807,9 @@ func (e *Engine) prefillSpans(arg runArgs, ids []int32) error {
 	// dispatch. The host consumes the tile only after the final span.
 	for layer := int32(3); layer < 40; layer += 4 {
 		arg.End = layer + 1
+		if layer == 39 && arg.LogitFrom == arg.Count {
+			return dispatch(e.GPU, e.prefillSpan, e.targetGroups, &arg)
+		}
 		enqueue(e.GPU, e.prefillSpan, e.targetGroups, &arg)
 		arg.First = layer
 		enqueue(e.GPU, e.sparsePrefill, min(uint32(arg.Count)*2, e.groups*32), &arg)
@@ -807,13 +817,21 @@ func (e *Engine) prefillSpans(arg runArgs, ids []int32) error {
 	return dispatch(e.GPU, e.prefillSpan, e.targetGroups, &arg)
 }
 
-func (e *Engine) reportTrace(rows int, wall time.Duration) {
+func (e *Engine) reportTrace(rows int, wall time.Duration, finalCacheOnly bool) {
 	times := unsafe.Slice((*uint64)(e.trace.Ptr()), 600)
 	var hc, gdn, qsa, fp, w4 uint64
 	var stages [2][5]uint64
 	var experts [2][4]uint64
 	for i := 0; i < 40; i++ {
 		t := times[i*6 : i*6+6]
+		if i == 39 && finalCacheOnly {
+			projected, stored := times[240+i*4], times[240+i*4+1]
+			hc += t[1] - t[0]
+			stages[1][0] += projected - t[1]
+			stages[1][1] += stored - projected
+			qsa += stored - t[1]
+			continue
+		}
 		hc += t[1] - t[0] + t[3] - t[2] + t[5] - t[4]
 		family := 0
 		if i%4 == 3 {

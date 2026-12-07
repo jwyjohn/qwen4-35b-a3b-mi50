@@ -92,7 +92,8 @@ __device__ __forceinline__ void forward_layers(Run &run, bool resume = false, co
         sync(run.barrier, epoch);
       }
       if (i % 4 == 3) {
-        qsa_prepare(layer, run, i, epoch);
+        // Earlier prompt tiles need the final layer only to populate its KV and index.
+        qsa_prepare(layer, run, i, epoch, Span && i == 39 && run.logitFrom == run.count);
         if constexpr (Span)
           return;
         qsa_attention(run, i, epoch);

@@ -114,6 +114,9 @@ func (e *Engine) prefillProjections(run runArgs, ids []int32) error {
 	chunkTile := e.chunkedGDN && (!denseG32 || arg.LogitFrom == arg.Count)
 	for layer := int32(0); layer < 40; layer++ {
 		arg.End = layer + 1
+		if layer == 39 && arg.LogitFrom == arg.Count {
+			return dispatch(e.GPU, span, e.targetGroups, &spanArgs)
+		}
 		enqueue(e.GPU, span, e.targetGroups, &spanArgs)
 		arg.First = layer
 		span = e.projection.resume
