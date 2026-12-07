@@ -17,7 +17,7 @@ __device__ uint32_t gdn_half_pair(float lo, float hi) {
   return __builtin_bit_cast(uint32_t, __floats2half2_rn(lo, hi));
 }
 
-extern "C" __global__ __launch_bounds__(512) void qwen4_gdn_factors(Run run) {
+template <bool Projected> __device__ __forceinline__ void gdn_factors(Run run) {
   constexpr int length = 32;
   int chunks = run.count / length, head = blockIdx.x / chunks, chunk = blockIdx.x % chunks;
   int lid = threadIdx.x;
@@ -25,6 +25,25 @@ extern "C" __global__ __launch_bounds__(512) void qwen4_gdn_factors(Run run) {
   __shared__ uint32_t keys[length][64], queries[length][64];
   __shared__ float coeff[2][length][length], decay[2][length][length], prefix[2][length];
 
+  if constexpr (Projected) {
+    const auto &layer = run.target->layers[run.first];
+    auto history = run.cache->conv + (run.first - run.first / 4) * 3 * 8192;
+    // Each workgroup owns its complete input chunk. All other chunks only read the history ring.
+    mark_stage(run, run.first, 0);
+    mark_stage(run, run.first, 1);
+    for (int task = lid / 64; task < 32; task += 8) {
+      int side = task % 4;
+      int channelHead = side == 0 ? head : side == 1 ? head + 16 : 32 + 2 * head + side - 2;
+      pack_gdn_head<true>(layer, run, history, chunk * length + task / 4 * 4, channelHead);
+    }
+    if (lid < 2 * length) {
+      int t = chunk * length + lid / 2, v = lid % 2, h = head * 2 + v;
+      auto &b = reinterpret_cast<GDNBlock *>(run.scores)[head * run.count + t];
+      b.alpha[v] = gdn_decay(layer, run.r[t].alpha[h], h);
+      b.beta[v] = sig(run.r[t].beta[h]);
+    }
+    __syncthreads();
+  }
   if (lid < 2 * length) {
     int v = lid / length, first = lid % length;
     float product = 1.f;
@@ -100,6 +119,9 @@ extern "C" __global__ __launch_bounds__(512) void qwen4_gdn_factors(Run run) {
     reinterpret_cast<uint32_t *>(gdn_chunk(run, chunk, head * 2 + which).key[channel])[t / 2] = pair;
   }
 }
+
+extern "C" __global__ __launch_bounds__(512) void qwen4_gdn_factors(Run run) { gdn_factors<false>(run); }
+extern "C" __global__ __launch_bounds__(512) void qwen4_projected_gdn_factors(Run run) { gdn_factors<true>(run); }
 
 // Each block keeps 32 of the 128 value columns across all chunks. Four
 // consecutive columns belong to one lane. State and deltas use paired FP16.

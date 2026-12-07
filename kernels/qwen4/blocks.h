@@ -673,8 +673,7 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
     for (int i = tid(); i < n * 32; i += nt()) {
       Row &a = r[i / 32];
       int h = i % 32;
-      float x = a.alpha[h] + __half2float(l.w[GDT][h]);
-      a.alpha[h] = expf(-expf(__half2float(l.w[GALOG][h])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
+      a.alpha[h] = gdn_decay(l, a.alpha[h], h);
       a.beta[h] = sig(a.beta[h]);
       if (packed) {
         auto &block = reinterpret_cast<GDNBlock *>(run.scores)[(h / 2) * n + i / 32];

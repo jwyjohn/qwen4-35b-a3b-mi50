@@ -150,12 +150,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_begin(Run 
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projection_resume(Run run) {
   forward_layers<true, false, true>(run, true);
 }
-// The projected rows feed the same convolution and WY factors as the resident chunk path.
-extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projected_chunk_pack(Run run) {
-  uint32_t epoch = initial_epoch(run.barrier);
-  gdn<true, false, true>(run.target->layers[run.first], run, run.first, epoch);
-}
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_projected_chunk_resume(Run run) {
+  if (run.first % 4 != 3) {
+    // Every chunk has finished reading the previous history before this dispatch.
+    auto history = run.cache->conv + (run.first - run.first / 4) * 3 * 8192;
+    for (int i = tid(); i < 3 * 8192; i += nt()) {
+      int t = run.count - 3 + i / 8192, ch = i % 8192;
+      history[((run.start + t) % 3) * 8192 + ch] = run.r[t].projectedGDN[ch];
+    }
+  }
   forward_layers<true, true, true>(run, true);
 }
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_chunk_begin(Run run) {

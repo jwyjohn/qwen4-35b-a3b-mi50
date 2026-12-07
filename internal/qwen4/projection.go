@@ -65,8 +65,7 @@ func (e *Engine) prefillProjections(arg runArgs) error {
 			})
 		}
 		if e.chunkedGDN && layer%4 != 3 {
-			enqueue(e.GPU, e.chunks.projectedPack, e.targetGroups, &arg)
-			e.enqueueGDNChunk(&arg)
+			e.enqueueGDNChunk(&arg, e.chunks.projectedFactors)
 		}
 	}
 	return dispatch(e.GPU, span, e.targetGroups, &arg)

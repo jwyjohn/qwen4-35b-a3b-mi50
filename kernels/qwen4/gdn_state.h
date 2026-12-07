@@ -12,66 +12,71 @@ __device__ __forceinline__ float gdn_input(const Row &row, int channel) {
     return __half2float(row.projectedGDN[channel]);
   return row.a[channel];
 }
-// Convolve four successive positions with one register window. Write normalized
-// queries, keys, and values directly in the layout consumed by the recurrent loop.
+__device__ float gdn_decay(const Layer &layer, float input, int head) {
+  float x = input + __half2float(layer.w[GDT][head]);
+  return expf(-expf(__half2float(layer.w[GALOG][head])) * (fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)))));
+}
+// A wave keeps a four-position convolution window for one head.
 template <bool Projected>
-__device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, H *history) {
+__device__ __forceinline__ void pack_gdn_head(const Layer &layer, Run &run, const H *history, int t0, int head) {
   constexpr int Steps = 4;
   auto blocks = reinterpret_cast<GDNBlock *>(run.scores);
   int n = run.count;
-  for (int task = wave(); task < ((n + Steps - 1) / Steps) * 64; task += waves()) {
-    int t0 = task / 64 * Steps, head = task % 64;
-    int ch = head * 128 + lane();
-    float weights[2][4], window[2][3];
+  int ch = head * 128 + lane();
+  float weights[2][4], window[2][3];
 #pragma unroll
-    for (int half = 0; half < 2; half++) {
-      int channel = ch + 64 * half;
-      uint2 raw = reinterpret_cast<const uint2 *>(layer.w[GCONV])[channel];
-      const H *encoded = reinterpret_cast<const H *>(&raw);
+  for (int half = 0; half < 2; half++) {
+    int channel = ch + 64 * half;
+    uint2 raw = reinterpret_cast<const uint2 *>(layer.w[GCONV])[channel];
+    const H *encoded = reinterpret_cast<const H *>(&raw);
 #pragma unroll
-      for (int k = 0; k < 4; k++)
-        weights[half][k] = __half2float(encoded[k]);
+    for (int k = 0; k < 4; k++)
+      weights[half][k] = __half2float(encoded[k]);
 #pragma unroll
-      for (int k = 0; k < 3; k++) {
-        int prior = t0 - 3 + k, pos = run.start + prior;
-        window[half][k] = prior >= 0 ? gdn_input<Projected>(run.r[prior], channel)
-                          : pos >= 0 ? __half2float(history[(pos % 3) * 8192 + channel])
-                                     : 0.f;
-      }
-    }
-    for (int t = t0; t < min(t0 + Steps, n); t++) {
-      float pair[2];
-#pragma unroll
-      for (int half = 0; half < 2; half++) {
-        float x = gdn_input<Projected>(run.r[t], ch + 64 * half);
-        float v = x * weights[half][3];
-#pragma unroll
-        for (int k = 0; k < 3; k++)
-          v += window[half][k] * weights[half][k];
-        pair[half] = fp16(silu(v));
-        window[half][0] = window[half][1];
-        window[half][1] = window[half][2];
-        window[half][2] = x;
-      }
-      if (head < 32) {
-        auto &block = blocks[(head % 16) * n + t];
-        float *dst = head < 16 ? block.q : block.k;
-        float norm = fmaf(pair[1], pair[1], pair[0] * pair[0]);
-        float scale = rsqrtf(sum(norm) + 1e-6f);
-#pragma unroll
-        for (int half = 0; half < 2; half++) {
-          int j = 64 * half + lane();
-          dst[(j % 16) * 8 + j / 16] = pair[half] * scale;
-        }
-      } else {
-        int valueHead = head - 32;
-        auto &block = blocks[(valueHead / 2) * n + t];
-#pragma unroll
-        for (int half = 0; half < 2; half++)
-          block.v[(valueHead % 2) * 128 + 64 * half + lane()] = pair[half];
-      }
+    for (int k = 0; k < 3; k++) {
+      int prior = t0 - 3 + k, pos = run.start + prior;
+      window[half][k] = prior >= 0 ? gdn_input<Projected>(run.r[prior], channel)
+                        : pos >= 0 ? __half2float(history[(pos % 3) * 8192 + channel])
+                                   : 0.f;
     }
   }
+  for (int t = t0; t < min(t0 + Steps, n); t++) {
+    float pair[2];
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      float x = gdn_input<Projected>(run.r[t], ch + 64 * half);
+      float v = x * weights[half][3];
+#pragma unroll
+      for (int k = 0; k < 3; k++)
+        v += window[half][k] * weights[half][k];
+      pair[half] = fp16(silu(v));
+      window[half][0] = window[half][1];
+      window[half][1] = window[half][2];
+      window[half][2] = x;
+    }
+    if (head < 32) {
+      auto &block = blocks[(head % 16) * n + t];
+      float *dst = head < 16 ? block.q : block.k;
+      float norm = fmaf(pair[1], pair[1], pair[0] * pair[0]);
+      float scale = rsqrtf(sum(norm) + 1e-6f);
+#pragma unroll
+      for (int half = 0; half < 2; half++) {
+        int j = 64 * half + lane();
+        dst[(j % 16) * 8 + j / 16] = pair[half] * scale;
+      }
+    } else {
+      int valueHead = head - 32;
+      auto &block = blocks[(valueHead / 2) * n + t];
+#pragma unroll
+      for (int half = 0; half < 2; half++)
+        block.v[(valueHead % 2) * 128 + 64 * half + lane()] = pair[half];
+    }
+  }
+}
+template <bool Projected>
+__device__ __noinline__ void pack_gdn_convolution(const Layer &layer, Run &run, const H *history) {
+  for (int task = wave(); task < ((run.count + 3) / 4) * 64; task += waves())
+    pack_gdn_head<Projected>(layer, run, history, task / 64 * 4, task % 64);
 }
 
 // A wave convolves one head at one position. Normalize its query or key
