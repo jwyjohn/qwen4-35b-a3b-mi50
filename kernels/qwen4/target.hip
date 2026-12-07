@@ -33,6 +33,8 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
     }
     sync(run.barrier, epoch);
   }
+  const bool fuseUpdate = Span && run.count >= 512;
+  bool updateOnEntry = false;
   for (int i = run.first; i < run.end; i++) {
     const Layer &layer = run.target->layers[i];
     if (Span && i == run.first && i % 4 == 3) {
@@ -42,7 +44,7 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
         run.ticks[i * 6] = __builtin_amdgcn_s_memrealtime();
       if (i == 1)
         engram(layer, run, epoch);
-      hc(layer, r, run.count, HN1, true, run.barrier, epoch);
+      hc<Span>(layer, r, run.count, HN1, true, run.barrier, epoch, updateOnEntry);
       if (run.ticks && !tid())
         run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
       if (i >= 20 && i <= 36 && i % 4 == 0 && run.auxFrom < run.count) {
@@ -68,14 +70,18 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
     }
     if (run.ticks && !tid())
       run.ticks[i * 6 + 2] = __builtin_amdgcn_s_memrealtime();
-    inject(r, run.count, run.barrier, epoch);
-    hc(layer, r, run.count, HN2, true, run.barrier, epoch);
+    if (!fuseUpdate)
+      inject(r, run.count, run.barrier, epoch);
+    hc<Span>(layer, r, run.count, HN2, true, run.barrier, epoch, fuseUpdate);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 3] = __builtin_amdgcn_s_memrealtime();
     moe(layer, run, i, epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 4] = __builtin_amdgcn_s_memrealtime();
-    inject(r, run.count, run.barrier, epoch);
+    // A span boundary and the Engram layer both consume the updated residual.
+    updateOnEntry = fuseUpdate && i + 1 < run.end && i + 1 != 1;
+    if (!updateOnEntry)
+      inject(r, run.count, run.barrier, epoch);
     if (run.ticks && !tid())
       run.ticks[i * 6 + 5] = __builtin_amdgcn_s_memrealtime();
   }

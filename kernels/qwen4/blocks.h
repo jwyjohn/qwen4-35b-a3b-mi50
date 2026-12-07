@@ -92,9 +92,36 @@ template <int Width> __device__ __noinline__ void verifier_control_up(const H *w
     __syncthreads();
   }
 }
-__device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e) {
+// One wave updates a complete residual stream. Each lane keeps its 32
+// channels until all lanes have the reciprocal RMS.
+__device__ __noinline__ void inject_norm(Row *r, int n, const H *weight) {
+  for (int job = wave(); job < n * 4; job += waves()) {
+    Row &a = r[job / 4];
+    int stream = job % 4, off = stream * D;
+    float factor = a.inject[stream], sum2 = 0, value[D / 64];
+#pragma unroll 4
+    for (int k = 0; k < D / 64; k++) {
+      int j = k * 64 + lane();
+      float v = fp16(a.res[off + j] + factor * a.result[j]);
+      value[k] = v;
+      a.res[off + j] = v;
+      sum2 = fmaf(v, v, sum2);
+    }
+    float scale = rsqrtf(sum(sum2) / D + 1e-6f);
+#pragma unroll 4
+    for (int k = 0; k < D / 64; k++) {
+      int j = off + k * 64 + lane();
+      a.controlNorm[j] = __float2half(value[k] * scale * (1.f + __half2float(weight[j])));
+    }
+  }
+}
+template <bool FuseUpdate = false>
+__device__ void hc(const Layer &l, Row *r, int n, int base, bool inject, uint32_t *f, uint32_t &e,
+                   bool updateResidual = false) {
   verifier_rows(n);
-  if (n < 16)
+  if (FuseUpdate && updateResidual)
+    inject_norm(r, n, l.w[base]);
+  else if (n < 16)
     norm_control(r, l.w[base], n);
   else
     norm(r->res, nullptr, l.w[base], D, 4, n, true, reinterpret_cast<uint32_t *>(r->controlNorm));
