@@ -385,8 +385,7 @@ __device__ void candidates(DraftRun &a, uint32_t &epoch) {
 } // namespace q4
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_draft_context(DraftRun a) {
   uint32_t e = initial_epoch(a.flags);
-  pack_input(a.r->aux, a.r->panelInput, 5 * D, a.count, a.flags, e);
-  linear_panel<5 * D, D>(a.model->fc, a.r->panelInput, a.r->result, a.count);
+  linear_panel<5 * D, D>(a.model->fc, a.r->aux, a.r->result, a.count);
   sync(a.flags, e);
   norm(a.r->result, a.r->x, a.model->hiddenNorm, D, 1, a.count, false);
   sync(a.flags, e);

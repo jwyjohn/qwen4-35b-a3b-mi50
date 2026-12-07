@@ -18,7 +18,7 @@ import (
 
 type runArgs struct {
 	Target, Cache, Rows, Barrier, Embedding, PLE, Logits, Scores, Selected, Ticks, Verify, Winners, Routes uint64
-	Start, Count, Capacity, Stride, First, End, LogitFrom                                                  int32
+	Start, Count, Capacity, Stride, First, End, LogitFrom, AuxFrom                                         int32
 }
 type residentKernels struct {
 	forward, prefillSpan, contextKV, propose *kfd.Kernel
@@ -367,7 +367,7 @@ func (e *Engine) descriptor(words []uint64) (uint64, error) {
 	return b.VA, nil
 }
 func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
-	if tile < 8 || tile > 4096 || capacity < tile || capacity > MaxContext {
+	if tile < 8 || tile > 6144 || capacity < tile || capacity > MaxContext {
 		return nil, fmt.Errorf("invalid tile or context capacity")
 	}
 	p, err := ReadPack(dir)
@@ -551,10 +551,10 @@ func (e *Engine) target(ids []int32, logits int) error {
 	if err != nil {
 		return err
 	}
-	return e.targetStaged(len(ids), logits, h, slot)
+	return e.targetStaged(len(ids), logits, h, slot, 0)
 }
-func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
-	if n < 1 || n > e.tile || logits < 0 || logits > min(n, 8) || e.Position+n > int(e.args.Capacity) {
+func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot, auxFrom int) error {
+	if n < 1 || n > e.tile || logits < 0 || logits > min(n, 8) || auxFrom < 0 || auxFrom > n || e.Position+n > int(e.args.Capacity) {
 		return fmt.Errorf("target tile out of bounds at %d (%d rows, %d logits)", e.Position, n, logits)
 	}
 	var err error
@@ -564,6 +564,7 @@ func (e *Engine) targetStaged(n, logits int, h History, slot promptSlot) error {
 	arg.Start = int32(e.Position)
 	arg.Count = int32(n)
 	arg.LogitFrom = int32(n - logits)
+	arg.AuxFrom = int32(auxFrom)
 	if e.deviceGreedy {
 		arg.Winners = e.winners.VA
 	}

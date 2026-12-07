@@ -128,7 +128,7 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
   }
   for (int t = 0; t < run.count; t++) {
     Row &r = run.r[t];
-    const auto &b = reinterpret_cast<const GDNBlock *>(run.scores)[(h / 2) * run.count + t];
+    auto &b = reinterpret_cast<GDNBlock *>(run.scores)[(h / 2) * run.count + t];
     const float *q = r.gu + (h / 2) * 128, *k = q + 2048;
     float kv[keys], qv[keys];
     if constexpr (Packed) {
@@ -169,7 +169,12 @@ __device__ __forceinline__ void gdn_columns(Run &run, H *state, int idx, int col
     for (int c = 0; c < cols; c++) {
       float value = row_sum(out[c]);
       if (!sub) {
-        r.c[col + c] = fp16(value * rsqrtf(128.f));
+        // The subgroup owns these value columns. After the update, reuse
+        // their contiguous input slots for the head normalization pass.
+        if constexpr (Packed)
+          b.v[col % 256 + c] = fp16(value * rsqrtf(128.f));
+        else
+          r.c[col + c] = fp16(value * rsqrtf(128.f));
         if constexpr (!Packed)
           if (run.verify)
             run.verify[t].delta[idx][col + c] = delta[c];

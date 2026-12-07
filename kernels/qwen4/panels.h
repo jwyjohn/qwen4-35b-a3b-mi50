@@ -162,12 +162,13 @@ __device__ __forceinline__ void stage_panel_vector(uint32_t (*tile)[Columns], in
 
 // Each lane updates eight rows and eight channels. Fetch the next K stripe
 // before consuming the current stripe in LDS.
-enum class PanelUse { Linear, ResidualMix, SharedRouter };
+enum class PanelUse { Linear, ResidualMix, SharedRouter, QsaKVIndex };
 template <int Shift, int ColumnStripe = 8, int RowStripe = 8, int Splits = 1, PanelUse Use = PanelUse::Linear>
 __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, float *out, int kdim, int m,
                                          int rows, Row *controls = nullptr, const Layer *layer = nullptr) {
   constexpr bool MixControls = Use == PanelUse::ResidualMix;
-  static_assert(Use != PanelUse::SharedRouter || (Shift == 0 && Splits == 1));
+  constexpr bool SharedRouter = Use == PanelUse::SharedRouter, QsaInputs = Use == PanelUse::QsaKVIndex;
+  static_assert(!(SharedRouter || QsaInputs) || (Shift == 0 && Splits == 1));
   static_assert(!MixControls || (ColumnStripe == 8 && RowStripe == 4 && Splits == 1));
   auto weights = reinterpret_cast<uint32_t (*)[128]>(workgroup_scratch());
   auto inputs = weights + 16;
@@ -177,19 +178,26 @@ __device__ __noinline__ void large_panel(const H *w, const uint32_t *input, floa
     int c0 = tile % (m / 128) * (MixControls ? 32 : 128), t0 = tile / (m / 128) * 128;
     const H *weight = w;
     float *output = out;
-    if constexpr (Use == PanelUse::SharedRouter) {
-      // A single tile queue covers the two shared projections and the router.
-      // All three consume the same packed activations.
-      weight = c0 < 512 ? w : c0 < 1024 ? layer->w[SU] : layer->w[ROUTER];
-      output = c0 < 512 ? out : c0 < 1024 ? controls->su : controls->route;
-      c0 %= 512;
+    int weightShift = Shift;
+    if constexpr (SharedRouter || QsaInputs) {
+      // The three projections share an input. The QSA index stores four channels per panel.
+      if (c0 >= 1024) {
+        weight = layer->w[SharedRouter ? ROUTER : IDX];
+        output = SharedRouter ? controls->route : controls->idx;
+        weightShift = SharedRouter ? 0 : 2;
+        c0 -= 1024;
+      } else if (c0 >= 512) {
+        weight = layer->w[SharedRouter ? SU : AV];
+        output = SharedRouter ? controls->su : controls->c;
+        c0 -= 512;
+      }
     }
-    constexpr int physical = 1 << Shift;
+    int physical = 1 << weightShift;
     int sourceCol = (lid / (4 * physical)) * physical + lid % physical, sourceGroup = lid / physical % 4;
     // Interleave the four residual streams in LDS. Two adjacent outputs then belong to one lane.
     int channel = MixControls ? sourceCol % 32 + (sourceCol / 32) * D : sourceCol;
     int slot = MixControls ? (sourceCol % 32 / 2) * 8 + sourceCol % 2 + sourceCol / 32 * 2 : sourceCol;
-    auto w0 = fp16_panel(weight, c0 + channel, kdim, Shift) + (sourceGroup + k0 / 8) * physical;
+    auto w0 = fp16_panel(weight, c0 + channel, kdim, weightShift) + (sourceGroup + k0 / 8) * physical;
     // Duplicated tail rows supply a valid source address. Only valid rows are written.
     auto x0 = reinterpret_cast<const uint4 *>(row(input, min(t0 + lid / 4, rows - 1))) + lid % 4 + k0 / 8;
     auto x1 =

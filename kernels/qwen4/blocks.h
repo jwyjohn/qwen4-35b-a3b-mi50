@@ -554,13 +554,16 @@ __device__ void gdn(const Layer &l, Run &run, int layer, uint32_t &e) {
   for (int i = wave(); i < n * 32; i += waves()) {
     Row &a = r[i / 32];
     int head = (i % 32) * 128;
+    const float *values = a.c + head;
+    if (packed)
+      values = reinterpret_cast<const GDNBlock *>(run.scores)[(i % 32 / 2) * n + i / 32].v + (i % 2) * 128;
     float v = 0;
     for (int k = lane(); k < 128; k += 64)
-      v = fmaf(a.c[head + k], a.c[head + k], v);
+      v = fmaf(values[k], values[k], v);
     float inv = rsqrtf(sum(v) / 128 + 1e-6f);
     int k = lane() * 2;
-    float x = fp16(a.c[head + k] * inv * __half2float(l.w[GN][k]) * sig(a.b[head + k]));
-    float y = fp16(a.c[head + k + 1] * inv * __half2float(l.w[GN][k + 1]) * sig(a.b[head + k + 1]));
+    float x = fp16(values[k] * inv * __half2float(l.w[GN][k]) * sig(a.b[head + k]));
+    float y = fp16(values[k + 1] * inv * __half2float(l.w[GN][k + 1]) * sig(a.b[head + k + 1]));
     a.panelInput[(head + k) / 2] = halfPair(x, y);
   }
   sync(f, e);

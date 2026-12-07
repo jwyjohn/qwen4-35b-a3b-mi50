@@ -95,9 +95,13 @@ __device__ void qsa_prepare(const Layer &l, Run &run, int layer, uint32_t &epoch
   auto f = run.barrier;
   QCache cache = run.cache->q[layer / 4];
   linear_panel<D, 8192>(l.w[AQ], r->panelInput, r->a, n);
-  linear_panel<D, 512>(l.w[AK], r->panelInput, r->b, n);
-  linear_panel<D, 512>(l.w[AV], r->panelInput, r->c, n);
-  linear_panel<D, 640>(l.w[IDX], r->panelInput, r->idx, n);
+  if (n >= 256) {
+    large_panel<0, 4, 4, 1, PanelUse::QsaKVIndex>(l.w[AK], r->panelInput, r->b, D, 1664, n, r, &l);
+  } else {
+    linear_panel<D, 512>(l.w[AK], r->panelInput, r->b, n);
+    linear_panel<D, 512>(l.w[AV], r->panelInput, r->c, n);
+    linear_panel<D, 640>(l.w[IDX], r->panelInput, r->idx, n);
+  }
   sync(f, epoch);
   mark_stage(run, layer, 0);
   for (int i = wave(); i < n * 16; i += waves()) {

@@ -251,17 +251,18 @@ func (e *Engine) prefill(prompt []int32, start int, spec bool, res *model.Result
 		if next == len(prompt) {
 			score = 1
 		}
-		if err = e.targetStaged(n, score, history, e.promptSlots[slot]); err != nil {
+		auxFrom := n
+		if spec {
+			auxFrom = min(n, max(0, len(prompt)-2048-start))
+		}
+		if err = e.targetStaged(n, score, history, e.promptSlots[slot], auxFrom); err != nil {
 			return err
 		}
-		if spec {
-			from := max(0, len(prompt)-2048-start)
-			if from < n {
-				if err = e.install(start, from, n-from); err != nil {
-					return err
-				}
-				res.DraftWindowRows += n - from
+		if auxFrom < n {
+			if err = e.install(start, auxFrom, n-auxFrom); err != nil {
+				return err
 			}
+			res.DraftWindowRows += n - auxFrom
 		}
 		if e.Progress != nil && (next/8192 != start/8192 || next == len(prompt)) {
 			e.Progress(next, len(prompt), time.Since(started))

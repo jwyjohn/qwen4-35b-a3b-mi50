@@ -45,10 +45,15 @@ template <bool Span> __device__ __forceinline__ void forward_layers(Run &run) {
       hc(layer, r, run.count, HN1, true, run.barrier, epoch);
       if (run.ticks && !tid())
         run.ticks[i * 6 + 1] = __builtin_amdgcn_s_memrealtime();
-      if (i >= 20 && i <= 36 && i % 4 == 0) {
+      if (i >= 20 && i <= 36 && i % 4 == 0 && run.auxFrom < run.count) {
         int tap = (i - 20) / 4;
-        for (int j = tid(); j < run.count * D; j += nt())
-          r[j / D].aux[tap * D + j % D] = r[j / D].x[j % D];
+        // The mixer already packed these FP16 activations for its next projection.
+        constexpr int vectors = D / 8;
+        for (int j = run.auxFrom * vectors + tid(); j < run.count * vectors; j += nt()) {
+          Row &row = r[j / vectors];
+          reinterpret_cast<uint4 *>(row.aux)[tap * vectors + j % vectors] =
+              reinterpret_cast<const uint4 *>(row.panelInput)[j % vectors];
+        }
         sync(run.barrier, epoch);
       }
       if (i % 4 == 3) {

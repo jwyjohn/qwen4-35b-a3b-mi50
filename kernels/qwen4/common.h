@@ -25,16 +25,25 @@ struct Layer {
 // Each request tile owns these rows. All long-lived tensors live outside the tile.
 struct alignas(16) Row {
   float res[8192];
+  float lo[256], inject[4], x[D], result[D];
+  float a[8192], b[4096];
+  // Attention consumes the value projection before it writes the head output.
   union {
-    float norm[8192];
-    H controlNorm[8192];
+    float c[4096], y[4096];
   };
-  float mix[8192], lo[256], inject[4], x[D], result[D];
-  float a[8192], b[4096], c[4096], y[4096], alpha[32], beta[32], idx[640];
+  float alpha[32], beta[32], idx[640];
   float route[256], ew[8], sharedGate;
   alignas(16) float sg[512], su[512], so[D];
   int ids[8];
+  // Residual mixing, routed experts, and attention reductions use disjoint phases.
   union {
+    struct {
+      union {
+        float norm[8192];
+        H controlNorm[8192];
+      };
+      float mix[8192];
+    };
     struct {
       float gu[8 * 1024], mid[8 * 512], expert[8 * D];
     };
@@ -42,7 +51,7 @@ struct alignas(16) Row {
   };
   float xScale, midScale[8];
   alignas(16) int8_t qx[D], qm[8 * 512];
-  float aux[5 * D];
+  alignas(16) uint32_t aux[5 * D / 2];
   alignas(16) uint32_t panelInput[5120];
 };
 struct QCache {
@@ -79,7 +88,7 @@ struct Run {
   int *winners;
   uint8_t *routes;
   int start, count, capacity, scoreStride;
-  int first, end, logitFrom;
+  int first, end, logitFrom, auxFrom;
 };
 // Each phase has exclusive use of this workgroup storage. The verifier can stage eight
 // full-width vocabulary inputs. Sharing it permits two resident blocks.

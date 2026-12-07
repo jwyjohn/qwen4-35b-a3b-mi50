@@ -95,7 +95,7 @@ __device__ __forceinline__ void wide_w4(const H *weights, Row *rows, const int *
     const auto &g = records[job / panels];
     int panel = job % panels;
     // A sparse expert tail shares the same route record and output slots.
-    if constexpr (Width == 64) {
+    if constexpr (Width == 64 && Down) {
       if (g.used <= 16) {
         w4_expert_tile<Down, 16, Cols>(weights, rows, g, panel);
         continue;
