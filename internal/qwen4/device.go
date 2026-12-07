@@ -322,34 +322,7 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = e.loadWeights(dir); err != nil {
-		return nil, err
-	}
 	var words []uint64
-	fields := fieldNames(kernels.Qwen4LayerFields)
-	for i := 0; i < 41; i++ {
-		for j, suffix := range fields {
-			name := fmt.Sprintf("layers.%d.%s", i, suffix)
-			needed := j < 15 || (i%4 == 3 && j >= 24 && j < 33) || (i%4 != 3 && j >= 15 && j < 24) || (i == 1 && j >= 33)
-			if i == 40 {
-				name = "hyper_connection_mixer." + strings.TrimPrefix(suffix, "attn_hyper_connection.")
-				needed = j < 3
-			}
-			a := e.addr[name]
-			if a == 0 && needed {
-				return nil, fmt.Errorf("missing device tensor %s", name)
-			}
-			words = append(words, a)
-		}
-	}
-	words = append(words, e.addr["lm_head.weight"])
-	if uint64(len(words)*8) != g.shape[1] {
-		return nil, fmt.Errorf("target descriptor size mismatch")
-	}
-	e.args.Target, err = e.descriptor(words)
-	if err != nil {
-		return nil, err
-	}
 	var allocationErr error
 	alloc := func(n uint64, kind kfd.Kind) *kfd.Buffer {
 		if allocationErr != nil {
@@ -377,10 +350,7 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	if uint64(len(words)*8) != g.shape[2] {
 		return nil, fmt.Errorf("cache descriptor size mismatch")
 	}
-	e.args.Cache, err = e.descriptor(words)
-	if err != nil {
-		return nil, err
-	}
+	cacheWords := words
 	e.args.Rows = alloc(uint64(tile)*g.shape[0], kfd.VRAM).VA
 	e.verifyLog = alloc(8*g.shape[5], kfd.VRAM).VA
 	e.args.Barrier = alloc(4096, kfd.VRAM).VA
@@ -415,6 +385,41 @@ func New(dir string, capacity, tile, cacheBytes int) (*Engine, error) {
 	e.args.Stride = int32(stride)
 	if allocationErr != nil {
 		return nil, allocationErr
+	}
+	// Reserve the full cache, row workspace and host mappings before streaming
+	// weights. Adding them in one burst to an almost-full active gfx906 VM
+	// caused a command-processor page fault on its next queue-ring read.
+	if err = e.loadWeights(dir); err != nil {
+		return nil, err
+	}
+	words = nil
+	fields := fieldNames(kernels.Qwen4LayerFields)
+	for i := 0; i < 41; i++ {
+		for j, suffix := range fields {
+			name := fmt.Sprintf("layers.%d.%s", i, suffix)
+			needed := j < 15 || (i%4 == 3 && j >= 24 && j < 33) || (i%4 != 3 && j >= 15 && j < 24) || (i == 1 && j >= 33)
+			if i == 40 {
+				name = "hyper_connection_mixer." + strings.TrimPrefix(suffix, "attn_hyper_connection.")
+				needed = j < 3
+			}
+			a := e.addr[name]
+			if a == 0 && needed {
+				return nil, fmt.Errorf("missing device tensor %s", name)
+			}
+			words = append(words, a)
+		}
+	}
+	words = append(words, e.addr["lm_head.weight"])
+	if uint64(len(words)*8) != g.shape[1] {
+		return nil, fmt.Errorf("target descriptor size mismatch")
+	}
+	e.args.Target, err = e.descriptor(words)
+	if err != nil {
+		return nil, err
+	}
+	e.args.Cache, err = e.descriptor(cacheWords)
+	if err != nil {
+		return nil, err
 	}
 	clear(e.staging.Bytes()[:4096])
 	if err = e.copy(e.staging.VA, e.args.Barrier, 4096); err != nil {
