@@ -10,6 +10,12 @@
 
 构建时执行 `./build.sh qwen4-mi50`。从目标与草稿快照导出时执行 `python tools/qwen4/export.py TARGET DRAFT models/qwen4-dense-g32`，导出环境需要 NumPy。执行 `dist/qwen4-mi50 -probe` 检查 GPU 队列。执行 `docker compose -f compose.qwen4.yaml up` 启动本机 HTTP 服务。配置的最大输入与输出总长为 328,704。
 
+### DFlash2 验证宽度和 FP16 舍入
+
+将同一条 GPQA 请求的串行对照从 12 个输出延长至 256 个。提交 `66aab7a` 的投机路径在第 84 个输出与串行目标分叉。逐层检查时，四行验证的第一个差异出现在第 1 层的 Engram 键投影。gfx906 编译器对串行路径使用一次 FP16 舍入，对部分多行路径先将乘积舍入到 FP32，再转为 FP16。新内核在短稠密投影和 GDN 投影中显式使用同一条混合精度指令。目标输出头保留 FP32 logits。
+
+修正后，两次独立的 DFlash2 解码均与原串行目标的全部 256 个 GPQA 输出一致。用另一段固定输入检查 2 至 8 行的验证宽度，每个位置的 248,320 个 logits 均与逐位置计算结果一致。设置 `QWEN4_TEST_PACK` 为稠密 G32 包的绝对路径，在 MI50 上运行 `go test ./internal/qwen4 -run TestVerifierLogits -count=1` 可复现宽度核对。
+
 ### DFlash2 合并写入已接受位置的 KV
 
 目标验证把下一段输入放在已接受行之后。同一条候选路径最多占八行。新草稿需要读取上下文时，五层 KV 投影一次处理这些行。拒绝的行由下一次目标验证覆盖。验证宽度使用请求内最近的平均草稿耗时，计入生成新候选和复用候选的轮次。

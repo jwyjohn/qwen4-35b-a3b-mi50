@@ -140,6 +140,13 @@ __device__ __noinline__ void gdn_prefill_gates(const Layer &layer, Row *rows, in
   }
 }
 
+// Round the scaled FP32 sum once. gfx906 can also select a separate
+// FP32 multiply and FP16 conversion, which rounds twice near half-way values.
+__device__ __forceinline__ float scaled_half(float value, float scale) {
+  uint32_t result;
+  asm("v_fma_mixlo_f16 %0,%1,%2,0" : "=v"(result) : "v"(value), "v"(scale));
+  return __half2float(__ushort_as_half(uint16_t(result)));
+}
 // Use the K dimension to fill the machine for narrow verifier matrices.
 // Each workgroup computes Columns outputs for Width consecutive tokens.
 template <int Width, int Columns, bool Listed = false>
@@ -187,13 +194,13 @@ __device__ __noinline__ void dense_short(const uint8_t *w, Row *r, float *out, i
     for (int i = lid; i < Width * Columns; i += 256) {
       int t = i / Columns, col = i % Columns;
       if (t0 + t < n) {
-        float value = ((partial[0][t][col] + partial[1][t][col]) + (partial[2][t][col] + partial[3][t][col])) *
-                      (r[t0 + t].denseScale / 16.f);
+        float sum = (partial[0][t][col] + partial[1][t][col]) + (partial[2][t][col] + partial[3][t][col]);
+        float scale = r[t0 + t].denseScale / 16.f;
         int output = job % tiles * Columns + col;
         if (stride)
-          out[(t0 + t) * stride + output] = value;
+          out[(t0 + t) * stride + output] = sum * scale;
         else
-          row(out, t0 + t)[output] = fp16(value);
+          row(out, t0 + t)[output] = scaled_half(sum, scale);
       }
     }
     __syncthreads();
@@ -246,16 +253,7 @@ __device__ __forceinline__ void gdn_wave_columns(const H *weight, Row *rows, flo
     value += __shfl_down(value, 32);
     if (lane() < Columns) {
       float scale = rows[t].denseScale / 16.f;
-      // Match the existing QKV FP32 product and the Z mixed-precision store.
-      if constexpr (Columns == 8) {
-        float product;
-        asm("v_mul_f32 %0,%1,%2" : "=v"(product) : "v"(value), "v"(scale));
-        row(out, t)[col] = fp16(product);
-      } else {
-        uint32_t bits;
-        asm("v_fma_mixlo_f16 %0,%1,%2,0" : "=v"(bits) : "v"(value), "v"(scale));
-        row(out, t)[col] = __half2float(__ushort_as_half(uint16_t(bits)));
-      }
+      row(out, t)[col] = scaled_half(value, scale);
     }
   }
 }
