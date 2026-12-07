@@ -85,7 +85,7 @@ __device__ int dot8nibbles(uint32_t w, uint32_t a, uint32_t b, int s) {
   asm("v_dot4_i32_i8 %0,%1,%2,%0" : "+v"(s) : "v"(high), "v"(b));
   return s;
 }
-template <bool Down, int W>
+template <bool Down, int W, bool Cached>
 __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pairs)[W], int used, int panel) {
   constexpr int K = Down ? 512 : D, N = Down ? D : 1024;
   int col = 64 * panel + lane();
@@ -95,7 +95,10 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
 #pragma unroll
   for (int v = 0; v < W; v++) {
     int p = pairs[v];
-    src[v] = Down ? r[p / 8].qm + (p % 8) * 512 : r[p / 8].qx;
+    if constexpr (Cached)
+      src[v] = reinterpret_cast<const int8_t *>(workgroup_scratch()) + (Down ? p * K : (p / 8) * K);
+    else
+      src[v] = Down ? r[p / 8].qm + (p % 8) * 512 : r[p / 8].qx;
   }
 
 #pragma unroll 2
@@ -123,7 +126,7 @@ __device__ void panel_dot(const H *weights, Row *r, int expert, const int (&pair
       dst[col] = fp16(accum[v] * (scale / 16.f));
     }
 }
-template <bool Down, bool High, int Width>
+template <bool Down, bool High, int Width, bool Cached>
 __device__ void run_expert_panel(const H *w, Row *r, int expert, const int *items, int used, int panel) {
   int pairs[Width];
 #pragma unroll
@@ -132,28 +135,40 @@ __device__ void run_expert_panel(const H *w, Row *r, int expert, const int *item
   if constexpr (High)
     expert_fp16<Down, Width>(w, r, expert, pairs, used, panel);
   else
-    panel_dot<Down, Width>(w, r, expert, pairs, used, panel);
+    panel_dot<Down, Width, Cached>(w, r, expert, pairs, used, panel);
 }
-template <bool Down, bool High = false>
+template <bool Down, bool High = false, bool Cached = false>
 __device__ void panel_projection(const Layer &l, Row *r, int n, const int *plan) {
   constexpr int N = Down ? D : 1024, panels = N / (High ? 16 : 64);
   const H *weights = l.w[Down ? DOWN : GATEUP];
+  if constexpr (Cached) {
+    constexpr int vectors = (Down ? 4096 : 2048) / 16;
+    auto dst = reinterpret_cast<uint4 *>(workgroup_scratch());
+    for (int i = threadIdx.x; i < n * vectors; i += 256) {
+      Row &v = r[i / vectors];
+      auto src = reinterpret_cast<const uint4 *>(Down ? v.qm : v.qx);
+      dst[i] = src[i % vectors];
+    }
+    __syncthreads();
+  }
   const auto *groups = reinterpret_cast<const ExpertGroup *>(plan + 1);
   bool grouped = n >= 4;
   int count = grouped ? *plan : n * 8;
   for (int i = wave(); i < count * panels; i += waves()) {
     int group = i / panels, panel = i % panels;
     if (!grouped) {
-      run_expert_panel<Down, High, 1>(weights, r, r[group / 8].ids[group % 8], &group, 1, panel);
+      run_expert_panel<Down, High, 1, Cached>(weights, r, r[group / 8].ids[group % 8], &group, 1, panel);
       continue;
     }
     const auto &g = groups[group];
     if (g.used == 1)
-      run_expert_panel<Down, High, 1>(weights, r, g.expert, g.pairs, 1, panel);
+      run_expert_panel<Down, High, 1, Cached>(weights, r, g.expert, g.pairs, 1, panel);
     else if (g.used <= 2)
-      run_expert_panel<Down, High, 2>(weights, r, g.expert, g.pairs, g.used, panel);
+      run_expert_panel<Down, High, 2, Cached>(weights, r, g.expert, g.pairs, g.used, panel);
     else
-      run_expert_panel<Down, High, 4>(weights, r, g.expert, g.pairs, g.used, panel);
+      run_expert_panel<Down, High, 4, Cached>(weights, r, g.expert, g.pairs, g.used, panel);
   }
+  if constexpr (Cached)
+    __syncthreads();
 }
 } // namespace q4

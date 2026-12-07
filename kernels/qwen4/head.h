@@ -4,14 +4,28 @@ namespace q4 {
 // Read the shared vocabulary matrix once for a target or draft block. Four
 // vocabulary rows share one wave. The greedy path reduces the scores in VRAM.
 template <int Width, bool Greedy>
-__device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f, uint32_t &e) {
+__device__ void head_rows(const H *w, Row *r, int rows, float *logits, int *winners, uint32_t *f,
+                          uint32_t &e) {
   constexpr int cols = 4;
   const uint4 *x[Width];
+  auto cached = reinterpret_cast<uint4(*)[D / 8]>(workgroup_scratch());
+  if constexpr (Width > 1) {
+    // The complete verifier and draft blocks fit in 32 KiB. Every vocabulary
+    // panel on this workgroup consumes the same staged input.
+    for (int i = threadIdx.x; i < Width * (D / 8); i += 256) {
+      int t = i / (D / 8), k = i % (D / 8);
+      cached[t][k] = reinterpret_cast<const uint4 *>(r[min(t, rows - 1)].panelInput)[k];
+    }
+    __syncthreads();
+  }
   float best[Width];
   int ids[Width];
 #pragma unroll
   for (int t = 0; t < Width; t++) {
-    x[t] = reinterpret_cast<const uint4 *>(r[min(t, rows - 1)].panelInput);
+    if constexpr (Width > 1)
+      x[t] = cached[t];
+    else
+      x[t] = reinterpret_cast<const uint4 *>(r[min(t, rows - 1)].panelInput);
     best[t] = -INFINITY;
     ids[t] = Vocab;
   }

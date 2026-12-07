@@ -3,6 +3,7 @@ package qwen4
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestDraftLatticeCorrection(t *testing.T) {
@@ -23,5 +24,43 @@ func TestDraftLatticeCorrection(t *testing.T) {
 	}
 	if l.continuation(2, 1234) != nil || l.continuation(4, l.tokens[3][0]) != nil {
 		t.Fatal("a new proposal is required for an absent anchor or short suffix")
+	}
+}
+
+func TestVerificationWidthUsesAdmittedEdges(t *testing.T) {
+	var p verificationPolicy
+	for range 3 {
+		p.observeCost(8, 50*time.Millisecond)
+	}
+	for range 2 {
+		p.observeCost(4, 32*time.Millisecond)
+	}
+	var confidence [7]float32
+	for i := range confidence {
+		confidence[i] = 0.99
+	}
+	if n := p.width(confidence, 8, 5*time.Millisecond); n != 8 {
+		t.Fatalf("high acceptance chose %d rows", n)
+	}
+	for range 32 {
+		p.observeEdge(0.99, false)
+	}
+	if n := p.width(confidence, 8, 5*time.Millisecond); n != 4 {
+		t.Fatalf("rejected edges chose %d rows", n)
+	}
+	if n := p.width(confidence, 2, 0); n != 2 {
+		t.Fatalf("tail grew to %d rows", n)
+	}
+}
+
+func TestCorrectedLatticeConfidence(t *testing.T) {
+	var l draftLattice
+	l.tokens[1][11] = 725
+	l.confidence[2][11] = 0.875
+	l.edges[2][11] = 5
+	l.confidence[3][5] = 0.5
+	conf := l.pathConfidence(2, []int32{725, 16, 19})
+	if conf[0] != 0.875 || conf[1] != 0.5 {
+		t.Fatalf("corrected path has confidence %v", conf)
 	}
 }

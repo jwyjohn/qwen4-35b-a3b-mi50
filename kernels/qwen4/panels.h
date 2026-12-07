@@ -32,10 +32,18 @@ __device__ void pack_input(float *x, uint32_t *out, int n, int rows, uint32_t *f
   }
   sync(f, e);
 }
-template <int Width, int Cols, bool Raw = false, int Physical = Cols>
+template <int Width, int Cols, bool Raw = false, int Physical = Cols, bool Cached = false>
 __device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float *out, int n, int m, int rows,
                                             const float *factors = nullptr) {
   constexpr int shards = 64 / Cols;
+  auto cache = reinterpret_cast<uint4 *>(workgroup_scratch());
+  if constexpr (Cached) {
+    for (int i = threadIdx.x; i < Width * (n / 8); i += 256) {
+      int t = i / (n / 8), k = i % (n / 8);
+      cache[i] = reinterpret_cast<const uint4 *>(row(x, min(t, rows - 1)))[k];
+    }
+    __syncthreads();
+  }
   for (int task = wave(); task < (m / Cols) * ((rows + Width - 1) / Width); task += waves()) {
     int col = task % (m / Cols) * Cols + lane() % Cols, t0 = task / (m / Cols) * Width;
     int used = min(Width, rows - t0);
@@ -43,7 +51,10 @@ __device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float
     const uint4 *activations[Width];
 #pragma unroll
     for (int t = 0; t < Width; t++)
-      activations[t] = reinterpret_cast<const uint4 *>(row(x, t0 + min(t, used - 1)));
+      if constexpr (Cached)
+        activations[t] = cache + t * (n / 8);
+      else
+        activations[t] = reinterpret_cast<const uint4 *>(row(x, t0 + min(t, used - 1)));
     float acc[Width] = {};
     // Read four consecutive stripes before consuming them. The gfx906
     // verifier can overlap these HBM requests with independent dot products.
@@ -78,6 +89,8 @@ __device__ __forceinline__ void panel_short(const H *w, const uint32_t *x, float
             row(out, t0 + t)[col] = fp16(v);
       }
   }
+  if constexpr (Cached)
+    __syncthreads();
 }
 template <int M, int Splits = 1>
 __device__ __forceinline__ void panel_gemm(const H *w, const uint32_t *x, float *out, int n, int m,
@@ -273,11 +286,76 @@ __device__ __noinline__ void control_down(const H *w, Row *r, int n) {
   else
     small_control<8>(w, r, n);
 }
+// A verifier block shares one 512-value activation stripe across four waves.
+template <int Width>
+__device__ __noinline__ void verifier_projection(const H *w, const uint32_t *x, float *out, int n, int m,
+                                                 int rows) {
+  constexpr int Columns = 32, Depth = 512, Burst = 2, span = Depth / 8;
+  int lid = threadIdx.x, ch = lid % Columns, part = lid / Columns;
+  auto tile = reinterpret_cast<uint4(*)[span]>(workgroup_scratch());
+  auto partial = reinterpret_cast<float (*)[Width][Columns]>(workgroup_scratch());
+  for (int task = blockIdx.x; task < (m / Columns) * ((rows + Width - 1) / Width); task += gridDim.x) {
+    int t0 = task / (m / Columns) * Width, c0 = task % (m / Columns) * Columns;
+    const uint4 *weights = fp16_panel(w, c0 + ch, n, 6);
+    float acc[Width] = {};
+    for (int start = 0; start < n / 8; start += span) {
+      for (int i = lid; i < Width * span; i += 256) {
+        int t = i / span, k = i % span;
+        tile[t][k] = reinterpret_cast<const uint4 *>(row(x, t0 + min(t, rows - t0 - 1)))[start + k];
+      }
+      __syncthreads();
+      for (int k0 = part; k0 < span; k0 += (256 / Columns) * Burst) {
+        uint4 wt[Burst];
+#pragma unroll
+        for (int j = 0; j < Burst; j++)
+          wt[j] = weights[(start + k0 + j * (256 / Columns)) * 64];
+#pragma unroll
+        for (int t = 0; t < Width; t++) {
+#pragma unroll
+          for (int j = 0; j < Burst; j++)
+            acc[t] = packed_dot8(wt[j], tile[t][k0 + j * (256 / Columns)], acc[t]);
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < Width; t++) {
+      float d = acc[t];
+#pragma unroll
+      for (int s = 32; s >= Columns; s /= 2)
+        d += __shfl_down(d, s);
+      if (lane() < Columns)
+        partial[lid / 64][t][ch] = d;
+    }
+    __syncthreads();
+    for (int i = lid; i < Width * Columns; i += 256) {
+      int t = i / Columns, c = i % Columns;
+      if (t0 + t < rows)
+        row(out, t0 + t)[c0 + c] =
+            fp16((partial[0][t][c] + partial[1][t][c]) + (partial[2][t][c] + partial[3][t][c]));
+    }
+    __syncthreads();
+  }
+}
 // Keep dimensions constant inside the inner loops. Reuse one compiled operation
 // at every layer with that shape.
 template <int n, int m>
 __device__ __noinline__ void linear_panel(const H *w, const uint32_t *x, float *out, int rows) {
-  if (rows < 16) {
+  if (rows <= 8 && n >= 512 && n <= 2048 && m >= 2048) {
+    if (rows == 1)
+      panel_short<1, 4, false, 64>(w, x, out, n, m, rows);
+    else if (rows <= 4)
+      panel_short<4, 4, false, 64, true>(w, x, out, n, m, rows);
+    else
+      panel_short<8, 4, false, 64, true>(w, x, out, n, m, rows);
+  } else if (rows < 16 && n >= 512 && m >= 2048) {
+    if (rows == 1)
+      verifier_projection<1>(w, x, out, n, m, rows);
+    else if (rows <= 4)
+      verifier_projection<4>(w, x, out, n, m, rows);
+    else
+      verifier_projection<8>(w, x, out, n, m, rows);
+  } else if (rows < 16) {
     if (rows == 1)
       short_projection<1>(w, x, out, n, m, rows);
     else if (rows <= 4)

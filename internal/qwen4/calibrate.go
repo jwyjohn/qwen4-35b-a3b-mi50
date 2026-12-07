@@ -7,7 +7,7 @@ import (
 )
 
 func (g *GPU) Calibrate() (map[string]float64, error) {
-	const bytes = 256 << 20
+	const bytes = 1 << 30
 	groups := g.groups * 16
 	src, err := g.d.Alloc(bytes, kfd.VRAM)
 	if err != nil {
@@ -50,11 +50,24 @@ func (g *GPU) Calibrate() (map[string]float64, error) {
 		Src, Dst uint64
 		N        int32
 	}{src.VA, dst.VA, bytes / 16}
-	wall, err := measure(func() error { return dispatch(g, g.bandwidth, groups, &arg) })
-	if err != nil {
-		return nil, err
+	// Small and large working sets favor different grid sizes. Use the
+	// highest median from these independent sustained read measurements.
+	for _, sample := range []struct {
+		size int32
+		key  string
+	}{
+		{256 << 20, "HBM_read_256MiB_GB_s"}, {1 << 30, "HBM_read_1024MiB_GB_s"},
+	} {
+		arg.N = sample.size / 16
+		for _, grid := range []uint32{2 * g.groups, 8 * g.groups, groups} {
+			wall, err := measure(func() error { return dispatch(g, g.bandwidth, grid, &arg) })
+			if err != nil {
+				return nil, err
+			}
+			res[sample.key] = max(res[sample.key], float64(sample.size)/1e9/wall)
+		}
+		res["HBM_read_GB_s"] = max(res["HBM_read_GB_s"], res[sample.key])
 	}
-	res["HBM_read_GB_s"] = bytes / 1e9 / wall
 	// Measure both directions through the same GTT and VRAM mappings as inference.
 	host, err := g.d.Alloc(32<<20, kfd.GTT)
 	if err != nil {
@@ -80,7 +93,7 @@ func (g *GPU) Calibrate() (map[string]float64, error) {
 			Out          uint64
 			Kind, Rounds int32
 		}{dst.VA, int32(i), 4096}
-		wall, err = measure(func() error { return dispatch(g, g.peak, groups, &p) })
+		wall, err := measure(func() error { return dispatch(g, g.peak, groups, &p) })
 		if err != nil {
 			return nil, err
 		}

@@ -220,6 +220,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     wide_w4<false, 32>(l.w[GATEUP], r, plan);
   else if (wide)
     wide_w4<false, 16>(l.w[GATEUP], r, plan);
+  else if (!high && n <= 8)
+    panel_projection<false, false, true>(l, r, n, plan);
   else if (!high)
     panel_projection<false>(l, r, n, plan);
   else
@@ -250,6 +252,8 @@ __device__ void moe(const Layer &l, Run &run, int layer, uint32_t &e) {
     wide_w4<true, 32>(l.w[DOWN], r, plan);
   else if (wide)
     wide_w4<true, 16>(l.w[DOWN], r, plan);
+  else if (!high && n <= 8)
+    panel_projection<true, false, true>(l, r, n, plan);
   else if (!high)
     panel_projection<true>(l, r, n, plan);
   else {

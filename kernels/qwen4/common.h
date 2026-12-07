@@ -70,10 +70,10 @@ struct Run {
   int start, count, capacity, scoreStride;
   int first, end, logitFrom;
 };
-// Each phase has exclusive use of this workgroup storage. The largest layout
-// holds the tiled QSA keys and queries. Sharing it permits two resident blocks.
+// Each phase has exclusive use of this workgroup storage. The verifier can stage eight
+// full-width vocabulary inputs. Sharing it permits two resident blocks.
 __device__ uint32_t *workgroup_scratch() {
-  __shared__ __align__(16) uint32_t storage[6144];
+  __shared__ __align__(16) uint32_t storage[8192];
   return storage;
 }
 __device__ int lane() { return threadIdx.x & 63; }
